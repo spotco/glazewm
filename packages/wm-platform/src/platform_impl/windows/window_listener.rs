@@ -112,11 +112,11 @@ impl WindowListener {
     id_object: i32,
     id_child: i32,
     _event_thread: u32,
-    _event_time: u32,
+    event_time: u32,
   ) {
-    let Some(event) =
-      classify_win_event(event_type, handle, id_object, id_child)
-    else {
+    let Some(event) = classify_win_event(
+      event_type, handle, id_object, id_child, event_time,
+    ) else {
       return;
     };
 
@@ -141,6 +141,7 @@ pub(super) fn classify_win_event(
   handle: HWND,
   id_object: i32,
   id_child: i32,
+  event_time_ms: u32,
 ) -> Option<WindowEvent> {
   let is_window_event =
     id_object == OBJID_WINDOW.0 && id_child == 0 && handle != HWND(0);
@@ -161,6 +162,7 @@ pub(super) fn classify_win_event(
     EVENT_SYSTEM_FOREGROUND => Some(WindowEvent::Focused {
       window: NativeWindow::new(handle.0).into(),
       notification,
+      event_time_ms: Some(event_time_ms),
     }),
     EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
       Some(WindowEvent::Hidden {

@@ -6370,6 +6370,7 @@ mod reorder_z_order_tests {
       hwnd,
       OBJID_WINDOW.0,
       1,
+      0,
     );
     assert!(child.is_none(), "a child control is not a window");
     assert!(
@@ -6381,6 +6382,7 @@ mod reorder_z_order_tests {
       EVENT_OBJECT_SHOW,
       hwnd,
       OBJID_WINDOW.0,
+      0,
       0,
     );
     assert!(matches!(shown, Some(WindowEvent::Shown { .. })));
@@ -6396,6 +6398,7 @@ mod reorder_z_order_tests {
       EVENT_OBJECT_DESTROY,
       hwnd,
       OBJID_WINDOW.0,
+      0,
       0,
     );
     assert!(matches!(

@@ -43,6 +43,17 @@ pub fn set_native_op_logger(logger: fn(&str)) {
   let _ = logger;
 }
 
+/// Millisecond tick shared with `EVENT_SYSTEM_FOREGROUND`'s `dwEventTime`.
+///
+/// The value comes from `GetTickCount` and wraps about every 49.7 days.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn foreground_event_tick() -> u32 {
+  // SAFETY: `GetTickCount` reads a process-wide counter and has no
+  // preconditions.
+  unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
+}
+
 /// Returns whether the current Windows process has a full elevated token.
 #[cfg(target_os = "windows")]
 pub fn is_process_elevated() -> Result<bool> {

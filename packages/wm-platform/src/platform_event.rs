@@ -15,9 +15,15 @@ pub enum PlatformEvent {
 #[derive(Clone, Debug)]
 pub enum WindowEvent {
   /// Window gained focus.
+  ///
+  /// `event_time_ms` is the platform foreground-event tick when the
+  /// notification has one. Windows supplies `dwEventTime` from the
+  /// `EVENT_SYSTEM_FOREGROUND` hook. Synthetic and macOS events use
+  /// `None`.
   Focused {
     window: NativeWindow,
     notification: WindowEventNotification,
+    event_time_ms: Option<u32>,
   },
 
   /// Window was hidden.

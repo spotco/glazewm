@@ -338,6 +338,7 @@ impl ApplicationObserver {
       "AXFocusedWindowChanged" => WindowEvent::Focused {
         window,
         notification: crate::WindowEventNotification(Some(notification)),
+        event_time_ms: None,
       },
       "AXWindowMoved" | "AXWindowResized" => WindowEvent::MovedOrResized {
         window,

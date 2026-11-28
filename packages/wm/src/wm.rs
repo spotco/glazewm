@@ -111,9 +111,11 @@ impl WindowManager {
         handle_mouse_move(&event, state, config)
       }
       PlatformEvent::Window(window_event) => match window_event {
-        WindowEvent::Focused { window, .. } => {
-          handle_window_focused(&window, state, config)
-        }
+        WindowEvent::Focused {
+          window,
+          event_time_ms,
+          ..
+        } => handle_window_focused(&window, event_time_ms, state, config),
         WindowEvent::Shown { window, .. } => {
           handle_window_shown(window, state, config)
         }

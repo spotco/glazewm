@@ -184,6 +184,7 @@ impl WindowListener {
           let _ = events_tx.send(WindowEvent::Focused {
             window: focused_window,
             notification: crate::WindowEventNotification(None),
+            event_time_ms: None,
           });
         }
         NotificationEvent::WorkspaceDidHideApplication(running_app) => {

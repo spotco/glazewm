@@ -47,6 +47,25 @@ struct LifecycleFocusRecovery {
   expires_at: Instant,
 }
 
+/// Windows moved to `Hiding` by one `platform_sync`, stamped with the
+/// foreground-event tick at the end of that sync.
+///
+/// A later `EVENT_SYSTEM_FOREGROUND` for one of these windows is the
+/// cloak echo of the switch. It is not a request to focus that workspace.
+#[cfg(target_os = "windows")]
+struct HideEchoSuppression {
+  native_ids: HashSet<WindowId>,
+  sync_tick_ms: u32,
+}
+
+/// How early a foreground event may be, relative to the end of the hiding
+/// sync, and still belong to that sync.
+///
+/// Events newer than the recorded tick are later activations. Those still
+/// focus the hidden workspace.
+#[cfg(target_os = "windows")]
+pub(crate) const HIDE_ECHO_MAX_LEAD_MS: u32 = 5_000;
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
@@ -74,6 +93,17 @@ pub struct WmState {
   /// recovery transaction. A matching event updates focus without
   /// implying a stacking activation.
   lifecycle_focus_recovery: Option<LifecycleFocusRecovery>,
+
+  /// Windows the in-progress sync has moved to `Hiding`.
+  ///
+  /// [`WmState::finish_hide_echo`] stamps this set. A sync that hides
+  /// nothing leaves the previous stamp in place.
+  #[cfg(target_os = "windows")]
+  hide_echo_pending: HashSet<WindowId>,
+
+  /// Latest completed hide echo. See [`HideEchoSuppression`].
+  #[cfg(target_os = "windows")]
+  hide_echo: Option<HideEchoSuppression>,
 
   /// Windows natively minimized by the active Show Desktop session. Their
   /// logical minimized transitions may temporarily simplify the live
@@ -164,6 +194,10 @@ impl WmState {
       prev_effects_window: None,
       recent_workspace_name: None,
       lifecycle_focus_recovery: None,
+      #[cfg(target_os = "windows")]
+      hide_echo_pending: HashSet::new(),
+      #[cfg(target_os = "windows")]
+      hide_echo: None,
       show_desktop_minimized: HashSet::new(),
       normal_z_order_by_workspace: HashMap::new(),
       show_desktop_snapshot: None,
@@ -786,6 +820,53 @@ impl WmState {
 
   pub(crate) fn clear_lifecycle_focus_recovery(&mut self) {
     self.lifecycle_focus_recovery = None;
+  }
+
+  /// Remember a window this sync is moving from shown to `Hiding`.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn note_hide_echo_window(&mut self, native_id: WindowId) {
+    self.hide_echo_pending.insert(native_id);
+  }
+
+  /// Stamp the windows noted since the previous call with `sync_tick_ms`.
+  ///
+  /// An empty note leaves the previous stamp in place, so a sync that
+  /// hides nothing does not drop an echo that has not been handled yet.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn finish_hide_echo(&mut self, sync_tick_ms: u32) {
+    if self.hide_echo_pending.is_empty() {
+      return;
+    }
+    self.hide_echo = Some(HideEchoSuppression {
+      native_ids: std::mem::take(&mut self.hide_echo_pending),
+      sync_tick_ms,
+    });
+  }
+
+  /// Whether `event_time_ms` is a foreground event from the sync that hid
+  /// `native_id`.
+  ///
+  /// Returns false when no hide has been recorded, the window was not
+  /// part of that hide, or the event is newer than the sync tick by more
+  /// than [`HIDE_ECHO_MAX_LEAD_MS`].
+  #[cfg(target_os = "windows")]
+  pub(crate) fn hide_echo_matches(
+    &self,
+    native_id: WindowId,
+    event_time_ms: u32,
+  ) -> bool {
+    let Some(echo) = &self.hide_echo else {
+      return false;
+    };
+    echo.native_ids.contains(&native_id)
+      && echo.sync_tick_ms.wrapping_sub(event_time_ms)
+        <= HIDE_ECHO_MAX_LEAD_MS
+  }
+
+  /// Tick recorded for the latest hide echo, when one exists.
+  #[cfg(all(test, target_os = "windows"))]
+  pub(crate) fn hide_echo_sync_tick(&self) -> Option<u32> {
+    self.hide_echo.as_ref().map(|echo| echo.sync_tick_ms)
   }
 
   #[must_use]

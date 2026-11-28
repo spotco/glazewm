@@ -85,6 +85,12 @@ pub fn platform_sync(
     }
   }
 
+  // Stamp hides after every native focus, cloak, and effect write in
+  // this sync. Foreground events those writes already queued carry an
+  // earlier `dwEventTime`.
+  #[cfg(target_os = "windows")]
+  state.finish_hide_echo(wm_platform::foreground_event_tick());
+
   state.pending_sync.clear();
 
   Ok(())
@@ -303,18 +309,32 @@ fn redraw_containers(
     }
 
     // Transition display state depending on whether window will be
-    // shown or hidden.
-    window.set_display_state(
-      match (window.display_state(), workspace.is_displayed()) {
+    // shown or hidden. A shown window whose workspace was just
+    // deactivated is the one whose cloak can emit a foreground echo.
+    #[cfg(target_os = "windows")]
+    let native_id = window.native().id();
+    let previous_display_state = window.display_state();
+    let workspace_is_displayed = workspace.is_displayed();
+    #[cfg(target_os = "windows")]
+    let entered_hiding = matches!(
+      (&previous_display_state, workspace_is_displayed),
+      (DisplayState::Shown | DisplayState::Showing, false)
+    );
+    let next_display_state =
+      match (previous_display_state.clone(), workspace_is_displayed) {
         (DisplayState::Hidden | DisplayState::Hiding, true) => {
           DisplayState::Showing
         }
         (DisplayState::Shown | DisplayState::Showing, false) => {
           DisplayState::Hiding
         }
-        _ => window.display_state(),
-      },
-    );
+        _ => previous_display_state,
+      };
+    #[cfg(target_os = "windows")]
+    if entered_hiding {
+      state.note_hide_echo_window(native_id);
+    }
+    window.set_display_state(next_display_state);
 
     let is_visible = matches!(
       window.display_state(),

@@ -19,9 +19,12 @@ use crate::{
 #[allow(clippy::too_many_lines)]
 pub fn handle_window_focused(
   native_window: &NativeWindow,
+  event_time_ms: Option<u32>,
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
+  #[cfg(not(target_os = "windows"))]
+  let _ = event_time_ms;
   let found_window = state.window_from_native(native_window);
   #[cfg(target_os = "windows")]
   let found_window =
@@ -154,10 +157,27 @@ pub fn handle_window_focused(
     // `Hiding` is included so a window stuck there (reposition failed
     // before cloak, so the state never reached `Hidden`) can still be
     // recovered from Alt-Tab instead of the focus event being dropped.
+    //
+    // A foreground event generated while this sync was cloaking the
+    // window is not that recovery. Following it switches back to the
+    // workspace that was just left.
     if matches!(
       window.display_state(),
       DisplayState::Hidden | DisplayState::Hiding
     ) {
+      #[cfg(target_os = "windows")]
+      if event_time_ms.is_some_and(|tick| {
+        state.hide_echo_matches(window.native().id(), tick)
+      }) {
+        record_focus_diagnostic(
+          state,
+          native_window,
+          crate::diagnostic_history::FocusOutcome::HideEcho,
+          Some(&window),
+        );
+        return Ok(());
+      }
+
       info!("Focusing off-screen window: {window}");
 
       focus_workspace(
@@ -413,6 +433,7 @@ mod tests {
 
     handle_window_focused(
       ignored_native.native(),
+      None,
       &mut state,
       &mut config,
     )
@@ -461,6 +482,7 @@ mod tests {
 
     handle_window_focused(
       ignored_native.native(),
+      None,
       &mut state,
       &mut config,
     )
@@ -511,9 +533,234 @@ mod tests {
     assert!(!state.pending_sync.needs_focus_update());
     assert!(state.pending_sync.workspaces_to_reorder().is_empty());
 
-    handle_window_focused(tiled_native.native(), &mut state, &mut config)
-      .expect("return focus to the tiled window");
+    handle_window_focused(
+      tiled_native.native(),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("return focus to the tiled window");
     assert_eq!(state.ignored_native_foreground, None);
     assert_eq!(state.pending_sync.workspaces_to_reorder().len(), 1);
+  }
+
+  /// One workspace switch that leaves `game` in `Hiding`.
+  ///
+  /// The returned tick is the foreground-event time `platform_sync`
+  /// recorded for that hide.
+  #[allow(clippy::too_many_lines)]
+  fn switch_from_game_to_brave() -> (
+    EventLoop,
+    WmState,
+    UserConfig,
+    crate::test_utils::TestNativeWindow,
+    crate::test_utils::TestNativeWindow,
+    TilingWindow,
+    u32,
+  ) {
+    let (event_loop, dispatcher) = EventLoop::new().expect("event loop");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state =
+      crate::wm_state::WmState::new(dispatcher, event_tx, exit_tx);
+
+    let display = state
+      .dispatcher
+      .sorted_displays()
+      .expect("test display")
+      .into_iter()
+      .next()
+      .expect("at least one display");
+    let monitor_properties = NativeMonitorProperties::try_from(&display)
+      .expect("monitor properties");
+    let monitor = add_monitor(display, monitor_properties, &mut state)
+      .expect("attach test monitor");
+
+    let game_workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "game".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    let brave_workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "brave".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    attach_container(
+      &game_workspace.clone().into(),
+      &monitor.clone().into(),
+      None,
+    )
+    .expect("attach game workspace");
+    attach_container(
+      &brave_workspace.clone().into(),
+      &monitor.into(),
+      None,
+    )
+    .expect("attach brave workspace");
+
+    let game_native = crate::test_utils::TestNativeWindow::new();
+    let brave_native = crate::test_utils::TestNativeWindow::new();
+    let game_window = TilingWindow::new(
+      None,
+      game_native.native().clone(),
+      test_properties("game"),
+      None,
+      RectDelta::zero(),
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let brave_window = TilingWindow::new(
+      None,
+      brave_native.native().clone(),
+      test_properties("brave"),
+      None,
+      RectDelta::zero(),
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    attach_container(
+      &game_window.clone().into(),
+      &game_workspace.clone().into(),
+      None,
+    )
+    .expect("attach game window");
+    attach_container(
+      &brave_window.clone().into(),
+      &brave_workspace.into(),
+      None,
+    )
+    .expect("attach brave window");
+    crate::commands::container::set_focused_descendant(
+      &game_window.clone().into(),
+      None,
+    );
+
+    let config_path = std::env::temp_dir()
+      .join(format!("glazewm-hide-echo-{}.yaml", uuid::Uuid::new_v4()));
+    let mut config =
+      UserConfig::new(Some(config_path)).expect("test config");
+    config.value.general.cursor_jump.enabled = false;
+
+    crate::commands::workspace::focus_workspace(
+      crate::models::WorkspaceTarget::Name("brave".into()),
+      &mut state,
+      &config,
+    )
+    .expect("switch to brave");
+    state.pending_sync.queue_focus_change();
+    crate::commands::general::platform_sync(&mut state, &config)
+      .expect("sync the workspace switch");
+
+    assert_eq!(
+      game_window.display_state(),
+      wm_common::DisplayState::Hiding,
+      "leaving the game workspace hides its window"
+    );
+    let sync_tick_ms = state
+      .hide_echo_sync_tick()
+      .expect("the switch records a hide echo");
+    assert!(
+      state.hide_echo_matches(game_native.native().id(), sync_tick_ms),
+      "the hidden game window is part of that echo"
+    );
+    assert_eq!(
+      focused_workspace_name(&state),
+      "brave",
+      "the switch lands on the requested workspace"
+    );
+
+    (
+      event_loop,
+      state,
+      config,
+      game_native,
+      brave_native,
+      game_window,
+      sync_tick_ms,
+    )
+  }
+
+  fn focused_workspace_name(state: &WmState) -> String {
+    state
+      .focused_container()
+      .expect("focused container")
+      .workspace()
+      .expect("workspace")
+      .config()
+      .name
+  }
+
+  #[test]
+  fn focus_echo_from_workspace_hide_does_not_switch_back() {
+    let (
+      _event_loop,
+      mut state,
+      mut config,
+      game_native,
+      _brave_native,
+      _game_window,
+      sync_tick_ms,
+    ) = switch_from_game_to_brave();
+
+    handle_window_focused(
+      game_native.native(),
+      Some(sync_tick_ms),
+      &mut state,
+      &mut config,
+    )
+    .expect("handle hide echo");
+
+    assert_eq!(
+      focused_workspace_name(&state),
+      "brave",
+      "a foreground event generated while hiding the previous workspace must not switch back"
+    );
+  }
+
+  #[test]
+  fn later_focus_of_hidden_window_still_switches_workspace() {
+    let (
+      _event_loop,
+      mut state,
+      mut config,
+      game_native,
+      _brave_native,
+      _game_window,
+      sync_tick_ms,
+    ) = switch_from_game_to_brave();
+
+    let later_tick = sync_tick_ms
+      .wrapping_add(crate::wm_state::HIDE_ECHO_MAX_LEAD_MS)
+      .wrapping_add(1);
+    handle_window_focused(
+      game_native.native(),
+      Some(later_tick),
+      &mut state,
+      &mut config,
+    )
+    .expect("handle a later focus of the hidden window");
+
+    assert_eq!(
+      focused_workspace_name(&state),
+      "game",
+      "a foreground event after the hide sync still focuses that workspace"
+    );
   }
 }

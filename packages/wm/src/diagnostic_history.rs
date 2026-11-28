@@ -73,6 +73,8 @@ pub enum FocusOutcome {
   UnknownForeground,
   AlreadySynced,
   ManualFocus,
+  /// Foreground event produced by cloaking a workspace we just hid.
+  HideEcho,
 }
 
 #[derive(Clone, Debug, Serialize)]
