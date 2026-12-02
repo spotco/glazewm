@@ -556,6 +556,23 @@ pub fn promote_ignored_window(
   reconcile_workspace_stack(&workspace, state, Some(native_window.id()));
 }
 
+/// Returns whether `frame` lies inside `monitor_bounds` and completely
+/// outside `working_area` (e.g. a docked `AppBar` occupying the reserved
+/// screen edge).
+#[cfg(target_os = "windows")]
+fn is_in_reserved_edge_strip(
+  frame: &Rect,
+  monitor_bounds: &Rect,
+  working_area: &Rect,
+) -> bool {
+  frame.width() > 0
+    && frame.height() > 0
+    && frame.x_overlap(monitor_bounds) > 0
+    && frame.y_overlap(monitor_bounds) > 0
+    && (frame.x_overlap(working_area) <= 0
+      || frame.y_overlap(working_area) <= 0)
+}
+
 /// Returns whether a managed HWND belongs in the visible normal band.
 #[cfg(target_os = "windows")]
 fn is_managed_normal_band_candidate(
@@ -631,19 +648,38 @@ fn reconcile_workspace_stack(
     .copied()
     .collect::<Vec<_>>();
 
+  let workspace_monitor = workspace.monitor();
   let workspace_monitor_id =
-    workspace.monitor().map(|monitor| monitor.id());
+    workspace_monitor.as_ref().map(CommonGetters::id);
+  let workspace_monitor_props = workspace_monitor
+    .as_ref()
+    .map(crate::models::Monitor::native_properties);
   let ignored = state
     .ignored_windows
     .iter()
     .filter(|window| {
+      let debug_info = window.debug_info();
       window.is_valid()
         && window.identity_is_current()
         && window.is_visible().unwrap_or(false)
         // Topmost ignored HWNDs stay outside the managed normal band. The
         // managed-window demote set above deliberately does not use this
         // cached diagnostic bit; the platform checks live styles instead.
-        && window.debug_info().is_topmost != Some(true)
+        && debug_info.is_topmost != Some(true)
+        // Docked AppBars (such as Zebar) occupy the reserved edge strip
+        // outside the monitor's working area and manage their own z-order.
+        // Keeping them out of the normal workspace stack prevents
+        // reconciliation from pushing them below unfocused fullscreen
+        // windows.
+        && !debug_info.frame.as_ref().is_some_and(|frame| {
+          workspace_monitor_props.as_ref().is_some_and(|props| {
+            is_in_reserved_edge_strip(
+              frame,
+              &props.bounds,
+              &props.working_area,
+            )
+          })
+        })
         && state.nearest_monitor(window).is_some_and(|monitor| {
           workspace_monitor_id == Some(monitor.id())
         })
@@ -1197,6 +1233,518 @@ mod tests {
       "stale HWND must skip both cloak and taskbar changes for \
        {hwnd_token}: {lines:?}"
     );
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn docked_edge_bar_is_excluded_from_normal_stack_reconciliation() {
+    use tokio::sync::mpsc;
+    use windows::{
+      core::PCWSTR,
+      Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::WindowsAndMessaging::{
+          CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
+          SetWindowPos, UnregisterClassW, HWND_TOP, SWP_NOACTIVATE,
+          SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW, WS_EX_NOACTIVATE,
+          WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        },
+      },
+    };
+    use wm_common::{GapsConfig, TilingDirection, WorkspaceConfig};
+    use wm_platform::{
+      EventLoop, NativeWindow, NativeWindowWindowsExt, Rect, RectDelta,
+    };
+
+    use crate::{
+      commands::{
+        container::{attach_container, set_focused_descendant},
+        monitor::add_monitor,
+      },
+      models::{
+        NativeMonitorProperties, NativeWindowProperties, TilingWindow,
+        Workspace,
+      },
+    };
+
+    unsafe extern "system" fn wnd_proc(
+      hwnd: HWND,
+      msg: u32,
+      wparam: WPARAM,
+      lparam: LPARAM,
+    ) -> LRESULT {
+      DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    struct PositionedTestWindow {
+      hwnd: HWND,
+      class_name: Vec<u16>,
+      native: NativeWindow,
+    }
+
+    impl PositionedTestWindow {
+      fn new(name: &str, rect: &Rect, tool_window: bool) -> Self {
+        let class =
+          format!("GlazeWmDockedBarTest-{name}-{}", uuid::Uuid::new_v4());
+        let class_name =
+          class.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let wc = WNDCLASSW {
+          lpfnWndProc: Some(wnd_proc),
+          lpszClassName: PCWSTR(class_name.as_ptr()),
+          ..Default::default()
+        };
+        let atom = unsafe { RegisterClassW(&raw const wc) };
+        assert_ne!(atom, 0, "register class {name}");
+
+        let title = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut ex_style = WS_EX_NOACTIVATE;
+        if tool_window {
+          ex_style |= WS_EX_TOOLWINDOW;
+        }
+        let hwnd = unsafe {
+          CreateWindowExW(
+            ex_style,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_VISIBLE,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            None,
+            None,
+            None,
+            None,
+          )
+        };
+        assert_ne!(hwnd.0, 0, "create window {name}");
+
+        Self {
+          hwnd,
+          class_name,
+          native: NativeWindow::from_handle(hwnd.0),
+        }
+      }
+    }
+
+    impl Drop for PositionedTestWindow {
+      fn drop(&mut self) {
+        unsafe {
+          let _ = DestroyWindow(self.hwnd);
+          let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), None);
+        }
+      }
+    }
+
+    let (_event_loop, dispatcher) = EventLoop::new().expect("event loop");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state =
+      crate::wm_state::WmState::new(dispatcher, event_tx, exit_tx);
+
+    let display = state
+      .dispatcher
+      .sorted_displays()
+      .expect("displays")
+      .into_iter()
+      .next()
+      .expect("display");
+    let mut monitor_properties =
+      NativeMonitorProperties::try_from(&display).expect("monitor");
+    let bounds = monitor_properties.bounds.clone();
+    let bar_height = 26;
+    monitor_properties.working_area = Rect::from_ltrb(
+      bounds.left,
+      bounds.top + bar_height,
+      bounds.right,
+      bounds.bottom,
+    );
+    let monitor = add_monitor(display, monitor_properties, &mut state)
+      .expect("attach monitor");
+
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "docked-bar-test".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    attach_container(&workspace.clone().into(), &monitor.into(), None)
+      .expect("attach workspace");
+
+    let bar_rect =
+      Rect::from_xy(bounds.left, bounds.top, bounds.width(), bar_height);
+    let game_rect = bounds.clone();
+    let tiled_rect = Rect::from_ltrb(
+      bounds.left,
+      bounds.top + bar_height,
+      bounds.left + (bounds.width() / 2),
+      bounds.bottom,
+    );
+
+    let bar_win = PositionedTestWindow::new("bar", &bar_rect, true);
+    let game_win = PositionedTestWindow::new("game", &game_rect, true);
+    let tiled_win = PositionedTestWindow::new("tiled", &tiled_rect, true);
+
+    let tiled_props = NativeWindowProperties {
+      title: "tiled".into(),
+      class_name: "test".into(),
+      process_name: "test".into(),
+      process_path: None,
+      frame: tiled_rect.clone(),
+      is_minimized: false,
+      is_maximized: false,
+      is_resizable: true,
+      shadow_borders: RectDelta::zero(),
+    };
+    let tiled = TilingWindow::new(
+      None,
+      tiled_win.native.clone(),
+      tiled_props,
+      None,
+      RectDelta::zero(),
+      tiled_rect,
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    attach_container(
+      &tiled.clone().into(),
+      &workspace.clone().into(),
+      None,
+    )
+    .expect("attach tiled");
+    set_focused_descendant(&tiled.clone().into(), None);
+
+    state.ignored_windows.push(bar_win.native.clone());
+    state.ignored_windows.push(game_win.native.clone());
+
+    // Place bar above the unfocused fullscreen game, then reconcile the
+    // workspace stack with the tiled window activated.
+    unsafe {
+      let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+      let _ = SetWindowPos(bar_win.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+      let _ =
+        SetWindowPos(tiled_win.hwnd, bar_win.hwnd, 0, 0, 0, 0, flags);
+      let _ =
+        SetWindowPos(game_win.hwnd, tiled_win.hwnd, 0, 0, 0, 0, flags);
+    }
+
+    state
+      .pending_sync
+      .queue_workspace_to_reorder(workspace.clone())
+      .queue_stack_activation(
+        &workspace,
+        tiled.id(),
+        crate::pending_sync::StackActivationReason::NativeActivation,
+      );
+    reconcile_workspace_stack(&workspace, &mut state, None);
+
+    let stack = state
+      .normal_z_order_for_workspace(workspace.id())
+      .expect("workspace stack recorded");
+    assert!(
+      !stack.contains(&bar_win.native.id()),
+      "docked edge bar must stay outside normal workspace z-order stack: {stack:?}"
+    );
+    assert!(
+      stack.contains(&game_win.native.id()),
+      "ignored fullscreen window overlapping working area must remain in normal stack: {stack:?}"
+    );
+    assert!(
+      stack.contains(&tiled_win.native.id()),
+      "managed tiled window must remain in normal stack: {stack:?}"
+    );
+
+    let ranks: std::collections::HashMap<WindowId, u32> =
+      sample_z_order_ranks(&[
+        bar_win.native.id(),
+        tiled_win.native.id(),
+        game_win.native.id(),
+      ])
+      .into_iter()
+      .collect();
+    assert!(
+      ranks[&bar_win.native.id()] < ranks[&game_win.native.id()],
+      "reconciling tiled/game must not push the docked edge bar beneath the unfocused fullscreen window: {ranks:?}"
+    );
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn reconcile_preserves_ignored_and_unrelated_topmost_windows_alongside_docked_bar(
+  ) {
+    use tokio::sync::mpsc;
+    use windows::{
+      core::PCWSTR,
+      Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::WindowsAndMessaging::{
+          CreateWindowExW, DefWindowProcW, DestroyWindow,
+          GetWindowLongPtrW, RegisterClassW, UnregisterClassW,
+          GWL_EXSTYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+          WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        },
+      },
+    };
+    use wm_common::{GapsConfig, TilingDirection, WorkspaceConfig};
+    use wm_platform::{
+      EventLoop, NativeWindow, NativeWindowWindowsExt, Rect, RectDelta,
+    };
+
+    use crate::{
+      commands::{
+        container::{attach_container, set_focused_descendant},
+        monitor::add_monitor,
+      },
+      models::{
+        NativeMonitorProperties, NativeWindowProperties, TilingWindow,
+        Workspace,
+      },
+    };
+
+    unsafe extern "system" fn wnd_proc(
+      hwnd: HWND,
+      msg: u32,
+      wparam: WPARAM,
+      lparam: LPARAM,
+    ) -> LRESULT {
+      DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    struct SynthWin {
+      hwnd: HWND,
+      class_name: Vec<u16>,
+      native: NativeWindow,
+    }
+
+    impl SynthWin {
+      fn new(name: &str, rect: &Rect, topmost: bool) -> Self {
+        let class =
+          format!("GlazeWmTopmostGuard-{name}-{}", uuid::Uuid::new_v4());
+        let class_name =
+          class.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let wc = WNDCLASSW {
+          lpfnWndProc: Some(wnd_proc),
+          lpszClassName: PCWSTR(class_name.as_ptr()),
+          ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassW(&raw const wc) }, 0);
+        let title = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        if topmost {
+          ex |= WS_EX_TOPMOST;
+        }
+        let hwnd = unsafe {
+          CreateWindowExW(
+            ex,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_VISIBLE,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            None,
+            None,
+            None,
+            None,
+          )
+        };
+        assert_ne!(hwnd.0, 0);
+        Self {
+          hwnd,
+          class_name,
+          native: NativeWindow::from_handle(hwnd.0),
+        }
+      }
+
+      fn is_topmost(&self) -> bool {
+        (unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) }
+          & isize::try_from(WS_EX_TOPMOST.0).unwrap_or_default())
+          != 0
+      }
+    }
+
+    impl Drop for SynthWin {
+      fn drop(&mut self) {
+        unsafe {
+          let _ = DestroyWindow(self.hwnd);
+          let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), None);
+        }
+      }
+    }
+
+    let (_event_loop, dispatcher) = EventLoop::new().expect("event loop");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state =
+      crate::wm_state::WmState::new(dispatcher, event_tx, exit_tx);
+
+    let display = state
+      .dispatcher
+      .sorted_displays()
+      .expect("displays")
+      .into_iter()
+      .next()
+      .expect("display");
+    let mut monitor_properties =
+      NativeMonitorProperties::try_from(&display).expect("monitor");
+    let bounds = monitor_properties.bounds.clone();
+    let bar_height = 26;
+    monitor_properties.working_area = Rect::from_ltrb(
+      bounds.left,
+      bounds.top + bar_height,
+      bounds.right,
+      bounds.bottom,
+    );
+    let monitor = add_monitor(display, monitor_properties, &mut state)
+      .expect("attach monitor");
+
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "topmost-preserve-test".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    attach_container(&workspace.clone().into(), &monitor.into(), None)
+      .expect("attach workspace");
+
+    let bar_rect =
+      Rect::from_xy(bounds.left, bounds.top, bounds.width(), bar_height);
+    let tiled_rect = Rect::from_ltrb(
+      bounds.left,
+      bounds.top + bar_height,
+      bounds.left + (bounds.width() / 2),
+      bounds.bottom,
+    );
+    let unrel_rect = Rect::from_xy(bounds.left + 80, bounds.top, 200, 160);
+
+    let bar_win = SynthWin::new("bar", &bar_rect, true);
+    let topmost_game = SynthWin::new("topmost-game", &bounds, true);
+    let unrelated_topmost =
+      SynthWin::new("unrelated-top", &unrel_rect, true);
+    let tiled_win = SynthWin::new("tiled", &tiled_rect, false);
+
+    let tiled_props = NativeWindowProperties {
+      title: "tiled".into(),
+      class_name: "test".into(),
+      process_name: "test".into(),
+      process_path: None,
+      frame: tiled_rect.clone(),
+      is_minimized: false,
+      is_maximized: false,
+      is_resizable: true,
+      shadow_borders: RectDelta::zero(),
+    };
+    let tiled = TilingWindow::new(
+      None,
+      tiled_win.native.clone(),
+      tiled_props,
+      None,
+      RectDelta::zero(),
+      tiled_rect,
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    attach_container(
+      &tiled.clone().into(),
+      &workspace.clone().into(),
+      None,
+    )
+    .expect("attach tiled");
+    set_focused_descendant(&tiled.clone().into(), None);
+
+    state.ignored_windows.push(bar_win.native.clone());
+    state.ignored_windows.push(topmost_game.native.clone());
+
+    state
+      .pending_sync
+      .queue_workspace_to_reorder(workspace.clone())
+      .queue_stack_activation(
+        &workspace,
+        tiled.id(),
+        crate::pending_sync::StackActivationReason::NativeActivation,
+      );
+    reconcile_workspace_stack(&workspace, &mut state, None);
+
+    assert!(
+      bar_win.is_topmost(),
+      "promoted docked bar must remain topmost after workspace reconciliation"
+    );
+    assert!(
+      topmost_game.is_topmost(),
+      "ignored topmost fullscreen game must not be globally demoted"
+    );
+    assert!(
+      unrelated_topmost.is_topmost(),
+      "unrelated topmost window must not be globally demoted"
+    );
+  }
+
+  #[test]
+  fn reserved_edge_strip_classifier_distinguishes_docked_bars_from_content_and_offscreen_windows(
+  ) {
+    let bounds = Rect::from_ltrb(0, 0, 1620, 1080);
+    let top_work = Rect::from_ltrb(0, 26, 1620, 1080);
+    let bottom_work = Rect::from_ltrb(0, 0, 1620, 1040);
+    let left_work = Rect::from_ltrb(40, 0, 1620, 1080);
+    let right_work = Rect::from_ltrb(0, 0, 1580, 1080);
+
+    // Docked bars occupying each reserved screen edge.
+    assert!(is_in_reserved_edge_strip(
+      &Rect::from_ltrb(0, 0, 1620, 26),
+      &bounds,
+      &top_work,
+    ));
+    assert!(is_in_reserved_edge_strip(
+      &Rect::from_ltrb(0, 1040, 1620, 1080),
+      &bounds,
+      &bottom_work,
+    ));
+    assert!(is_in_reserved_edge_strip(
+      &Rect::from_ltrb(0, 0, 40, 1080),
+      &bounds,
+      &left_work,
+    ));
+    assert!(is_in_reserved_edge_strip(
+      &Rect::from_ltrb(1580, 0, 1620, 1080),
+      &bounds,
+      &right_work,
+    ));
+
+    // Ignored fullscreen game covers working area -> NOT a docked bar.
+    assert!(!is_in_reserved_edge_strip(&bounds, &bounds, &top_work));
+    // Normal floating/ignored window inside working area -> NOT a docked
+    // bar.
+    assert!(!is_in_reserved_edge_strip(
+      &Rect::from_ltrb(100, 100, 900, 700),
+      &bounds,
+      &top_work,
+    ));
+    // Off-screen test window outside monitor bounds -> NOT a docked bar.
+    assert!(!is_in_reserved_edge_strip(
+      &Rect::from_xy(-32_000, -32_000, 160, 100),
+      &bounds,
+      &top_work,
+    ));
+    // Non-docked bar when working area equals monitor bounds -> NOT
+    // excluded.
+    assert!(!is_in_reserved_edge_strip(
+      &Rect::from_ltrb(0, 0, 1620, 26),
+      &bounds,
+      &bounds,
+    ));
   }
 }
 
