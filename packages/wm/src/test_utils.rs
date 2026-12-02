@@ -39,6 +39,19 @@ pub(crate) struct TestNativeWindow {
 
 impl TestNativeWindow {
   pub(crate) fn new() -> Self {
+    Self::create(HWND::default())
+  }
+
+  /// Creates a top-level window owned by `owner`.
+  ///
+  /// The owner link is a real Win32 `GW_OWNER` relationship. Callers that
+  /// need a separate-process window use [`TestNativeWindow::new`], which
+  /// passes no owner.
+  pub(crate) fn with_owner(owner: &NativeWindow) -> Self {
+    Self::create(HWND(owner.id().0))
+  }
+
+  fn create(owner: HWND) -> Self {
     let id = NEXT_TEST_WINDOW.fetch_add(1, Ordering::Relaxed);
     let class = format!("GlazeWmNativeTest{}-{id}", std::process::id());
     let class_name =
@@ -65,7 +78,7 @@ impl TestNativeWindow {
         -32_000,
         160,
         100,
-        None,
+        owner,
         None,
         None,
         None,

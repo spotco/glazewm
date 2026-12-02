@@ -2372,6 +2372,183 @@ mod tests {
       }
     }
   }
+
+  /// P4V-shaped fullscreen parent, unowned floating diff, and a tiled
+  /// peer.
+  ///
+  /// The diff has no Win32 owner, matching a separate-process tool.
+  /// Closing it must restore logical focus, native foreground,
+  /// fullscreen state, geometry, and the shell mark without pulling
+  /// fullscreen into the normal band.
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn unowned_diff_close_restores_fullscreen_parent() {
+    use crate::{
+      commands::{
+        container::set_focused_descendant, window::unmanage_window_at,
+      },
+      wm_state::{arrange_fullscreen_diff_scene, FullscreenDiffOptions},
+    };
+
+    for shown_on_top in [false, true] {
+      for foreground_first in [false, true] {
+        wm_platform::set_native_op_logger(record_fullscreen_focus_op);
+        let (event_loop, dispatcher) =
+          EventLoop::new().expect("event loop");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state =
+          crate::wm_state::WmState::new(dispatcher, event_tx, exit_tx);
+        let scene = arrange_fullscreen_diff_scene(
+          &mut state,
+          FullscreenDiffOptions {
+            shown_on_top,
+            parent_minimized: false,
+          },
+        );
+        let _event_loop = event_loop;
+        let config_path = std::env::temp_dir().join(format!(
+          "glazewm-bug3-diff-{}-{}-{}.yaml",
+          shown_on_top,
+          foreground_first,
+          uuid::Uuid::new_v4()
+        ));
+        let mut config =
+          UserConfig::new(Some(config_path)).expect("test config");
+        config.value.general.cursor_jump.enabled = false;
+        for effect in [
+          &mut config.value.window_effects.focused_window,
+          &mut config.value.window_effects.other_windows,
+        ] {
+          effect.border.enabled = false;
+          effect.hide_title_bar.enabled = false;
+          effect.corner_style.enabled = false;
+          effect.transparency.enabled = false;
+        }
+
+        let label = format!(
+          "shown_on_top={shown_on_top} foreground_first={foreground_first}"
+        );
+        set_focused_descendant(&scene.fullscreen.clone().into(), None);
+        state.pending_sync.clear();
+        state.set_focused_window_for_test(Some(
+          scene.fullscreen.native().clone(),
+        ));
+        clear_fullscreen_mark_log();
+        platform_sync(&mut state, &config).expect("engage fullscreen");
+        assert_eq!(
+          scene.fullscreen.state(),
+          WindowState::Fullscreen(wm_common::FullscreenStateConfig {
+            maximized: false,
+            shown_on_top,
+          }),
+          "{label}: parent stays fullscreen"
+        );
+        let frame =
+          scene.fullscreen.native().debug_info().frame.expect("frame");
+
+        state
+          .set_focused_window_for_test(Some(scene.diff.native().clone()));
+        clear_fullscreen_mark_log();
+        handle_window_focused(
+          &scene.diff.native(),
+          Some(4_000),
+          &mut state,
+          &mut config,
+        )
+        .expect("focus diff");
+        platform_sync(&mut state, &config).expect("sync diff focus");
+        assert_eq!(
+          fullscreen_mark_values(scene.fullscreen.native().id().0),
+          vec![false],
+          "{label}: opening the diff releases the shell mark"
+        );
+        assert_ne!(
+          scene.fullscreen.native().debug_info().is_topmost,
+          Some(true),
+          "{label}: unfocused fullscreen is not topmost"
+        );
+
+        let tick = 4_100;
+        if foreground_first {
+          state.set_focused_window_for_test(Some(
+            scene.tiled.native().clone(),
+          ));
+          handle_window_focused(
+            &scene.tiled.native(),
+            Some(tick),
+            &mut state,
+            &mut config,
+          )
+          .expect("os foreground");
+        }
+        let frame_before_close = scene
+          .fullscreen
+          .native()
+          .debug_info()
+          .frame
+          .expect("frame before close");
+        assert_eq!(frame_before_close, frame, "{label}: frame drifted");
+
+        state.set_focused_window_for_test(None);
+        clear_fullscreen_mark_log();
+        unmanage_window_at(
+          scene.diff.clone().into(),
+          Some(tick),
+          &mut state,
+        )
+        .expect("close diff");
+        platform_sync(&mut state, &config).expect("restore parent");
+
+        assert_eq!(
+          state.focused_container().expect("focus").id(),
+          scene.fullscreen.id(),
+          "{label}: logical focus returns to the fullscreen parent"
+        );
+        assert_eq!(
+          scene.fullscreen.state(),
+          WindowState::Fullscreen(wm_common::FullscreenStateConfig {
+            maximized: false,
+            shown_on_top,
+          }),
+          "{label}: fullscreen state is retained"
+        );
+        assert_eq!(
+          scene.fullscreen.native().debug_info().frame,
+          Some(frame.clone()),
+          "{label}: fullscreen geometry is retained"
+        );
+        assert_eq!(
+          fullscreen_mark_values(scene.fullscreen.native().id().0),
+          vec![true],
+          "{label}: shell mark is restored, log={:?}",
+          FULLSCREEN_FOCUS_LOG.lock().expect("mark log")
+        );
+        assert_eq!(
+          scene.fullscreen.native().debug_info().is_topmost,
+          Some(shown_on_top),
+          "{label}: topmost follows shown_on_top once focused"
+        );
+        let workspace_id = scene.workspace.id();
+        let stack = state
+          .normal_z_order_for_workspace(workspace_id)
+          .unwrap_or_default();
+        assert!(
+          !stack.contains(&scene.fullscreen.native().id()),
+          "{label}: fullscreen stays outside the normal band: {stack:?}"
+        );
+        assert!(
+          !stack.contains(&scene.diff.native().id()),
+          "{label}: closed diff leaves the normal band: {stack:?}"
+        );
+        assert_eq!(
+          scene.diff.native().debug_info().owner_handle,
+          None,
+          "{label}: diff stayed unowned"
+        );
+      }
+    }
+  }
 }
 
 #[allow(clippy::too_many_lines)] // The display transition and Win32

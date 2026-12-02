@@ -3,12 +3,13 @@ use wm_common::{DisplayState, HideMethod};
 use wm_platform::NativeWindow;
 
 use crate::{
-  commands::window::unmanage_window, traits::WindowGetters,
+  commands::window::unmanage_window_at, traits::WindowGetters,
   user_config::UserConfig, wm_state::WmState,
 };
 
 pub fn handle_window_hidden(
   native_window: &NativeWindow,
+  event_time_ms: Option<u32>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
@@ -31,7 +32,7 @@ pub fn handle_window_hidden(
     if window.display_state() == DisplayState::Shown
       && !window.native().is_visible().unwrap_or(false)
     {
-      unmanage_window(window, state)?;
+      unmanage_window_at(window, event_time_ms, state)?;
     }
   }
 

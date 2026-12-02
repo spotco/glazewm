@@ -115,6 +115,23 @@ pub fn handle_window_focused(
       .pending_sync
       .stack_activation(&workspace)
       .is_some_and(|activation| activation.window_id == window.id());
+    #[cfg(target_os = "windows")]
+    if !lifecycle_recovery
+      && state
+        .foreground_is_os_close_successor(native_window, event_time_ms)
+    {
+      // The close burst already chose a focus target. This foreground
+      // event is Windows activating the next normal-band window. Keep
+      // the recovery target and ask sync to focus it again.
+      state.pending_sync.queue_focus_change();
+      record_focus_diagnostic(
+        state,
+        native_window,
+        crate::diagnostic_history::FocusOutcome::OsCloseFallback,
+        Some(&window),
+      );
+      return Ok(());
+    }
     if !lifecycle_recovery {
       // A different live native foreground transition supersedes the
       // automatic fallback request. This preserves a real owner/app focus
@@ -190,7 +207,14 @@ pub fn handle_window_focused(
       )?;
     }
 
-    // Update the WM's focus state.
+    // Update the WM's focus state. Record the handoff first so the
+    // previous MRU window is still second in focus order.
+    #[cfg(target_os = "windows")]
+    if !lifecycle_recovery {
+      if let Ok(previous) = focused_container.as_window_container() {
+        state.note_focus_handoff(&previous, &window, event_time_ms);
+      }
+    }
     set_focused_descendant(&window.clone().into(), None);
 
     // Run window rules for focus events.
@@ -782,6 +806,90 @@ mod tests {
       focused_workspace_name(&state),
       "game",
       "a foreground event after the hide sync still focuses that workspace"
+    );
+  }
+
+  fn bug3_state() -> (EventLoop, WmState, UserConfig) {
+    let (event_loop, dispatcher) = EventLoop::new().expect("event loop");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let state = WmState::new(dispatcher, event_tx, exit_tx);
+    let path = std::env::temp_dir()
+      .join(format!("glazewm-bug3-focus-{}.yaml", uuid::Uuid::new_v4()));
+    let mut config = UserConfig::new(Some(path)).expect("test config");
+    config.value.general.cursor_jump.enabled = false;
+    (event_loop, state, config)
+  }
+
+  #[test]
+  fn os_successor_foreground_during_recovery_does_not_steal_focus() {
+    use crate::{
+      commands::window::unmanage_window_at,
+      wm_state::{arrange_fullscreen_diff_scene, FullscreenDiffOptions},
+    };
+
+    let (_event_loop, mut state, mut config) = bug3_state();
+    let scene = arrange_fullscreen_diff_scene(
+      &mut state,
+      FullscreenDiffOptions {
+        shown_on_top: false,
+        parent_minimized: false,
+      },
+    );
+    let tick = 8_000;
+    unmanage_window_at(scene.diff.clone().into(), Some(tick), &mut state)
+      .expect("close diff");
+    assert_eq!(
+      state.focused_container().expect("focus").id(),
+      scene.fullscreen.id()
+    );
+
+    handle_window_focused(
+      &scene.tiled.native(),
+      Some(tick),
+      &mut state,
+      &mut config,
+    )
+    .expect("os successor foreground");
+
+    assert_eq!(
+      state.focused_container().expect("focus").id(),
+      scene.fullscreen.id(),
+      "the close burst must keep the fullscreen parent"
+    );
+  }
+
+  #[test]
+  fn user_focus_during_recovery_is_preserved() {
+    use crate::{
+      commands::window::unmanage_window_at,
+      wm_state::{arrange_fullscreen_diff_scene, FullscreenDiffOptions},
+    };
+
+    let (_event_loop, mut state, mut config) = bug3_state();
+    let scene = arrange_fullscreen_diff_scene(
+      &mut state,
+      FullscreenDiffOptions {
+        shown_on_top: false,
+        parent_minimized: false,
+      },
+    );
+    let tick = 8_000;
+    unmanage_window_at(scene.diff.clone().into(), Some(tick), &mut state)
+      .expect("close diff");
+
+    handle_window_focused(
+      &scene.tiled.native(),
+      Some(tick + 500),
+      &mut state,
+      &mut config,
+    )
+    .expect("later user focus");
+
+    assert_eq!(
+      state.focused_container().expect("focus").id(),
+      scene.tiled.id(),
+      "a focus change after the close burst is the user's"
     );
   }
 }

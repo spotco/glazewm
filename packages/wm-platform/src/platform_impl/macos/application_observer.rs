@@ -201,6 +201,7 @@ impl ApplicationObserver {
       if let Err(err) = self.events_tx.send(WindowEvent::Destroyed {
         window_id: window.id(),
         notification: crate::WindowEventNotification(None),
+        event_time_ms: None,
       }) {
         tracing::warn!(
           "Failed to send window event for PID {}: {}",
@@ -216,6 +217,7 @@ impl ApplicationObserver {
       if let Err(err) = self.events_tx.send(WindowEvent::Hidden {
         window: window.clone(),
         notification: crate::WindowEventNotification(None),
+        event_time_ms: None,
       }) {
         tracing::warn!(
           "Failed to send window event for PID {}: {}",
@@ -289,6 +291,7 @@ impl ApplicationObserver {
         if let Err(err) = context.events_tx.send(WindowEvent::Destroyed {
           window_id: window.id(),
           notification: crate::WindowEventNotification(Some(notification)),
+          event_time_ms: None,
         }) {
           tracing::warn!(
             "Failed to send window event for PID {}: {}",

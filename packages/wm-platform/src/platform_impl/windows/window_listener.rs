@@ -158,6 +158,7 @@ pub(super) fn classify_win_event(
     EVENT_OBJECT_DESTROY => Some(WindowEvent::Destroyed {
       window_id: WindowId(handle.0),
       notification,
+      event_time_ms: Some(event_time_ms),
     }),
     EVENT_SYSTEM_FOREGROUND => Some(WindowEvent::Focused {
       window: NativeWindow::new(handle.0).into(),
@@ -168,6 +169,7 @@ pub(super) fn classify_win_event(
       Some(WindowEvent::Hidden {
         window: NativeWindow::new(handle.0).into(),
         notification,
+        event_time_ms: Some(event_time_ms),
       })
     }
     EVENT_OBJECT_LOCATIONCHANGE => Some(WindowEvent::MovedOrResized {

@@ -3,13 +3,16 @@ use tracing::info;
 use wm_platform::WindowId;
 
 use crate::{
-  commands::{window::unmanage_window, workspace::deactivate_workspace},
+  commands::{
+    window::unmanage_window_at, workspace::deactivate_workspace,
+  },
   traits::{CommonGetters, WindowGetters},
   wm_state::WmState,
 };
 
 pub fn handle_window_destroyed(
   native_window_id: WindowId,
+  event_time_ms: Option<u32>,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
   let found_window = state
@@ -22,7 +25,7 @@ pub fn handle_window_destroyed(
     let workspace = window.workspace().context("No workspace.")?;
 
     info!("Window closed: {window}");
-    unmanage_window(window, state)?;
+    unmanage_window_at(window, event_time_ms, state)?;
 
     // Destroy parent workspace if window was killed while its workspace
     // was not displayed (e.g. via task manager).
