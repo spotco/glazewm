@@ -7336,7 +7336,7 @@ mod fullscreen_focus_z_order_tests {
   fn visible_wallpaper_hwnds() -> Vec<HWND> {
     let mut found = Vec::new();
     let shell = unsafe { GetShellWindow() };
-    if shell.0 != 0 {
+    if super::is_visible_wallpaper(shell) {
       found.push(shell);
     }
     let mut hwnd = unsafe { GetTopWindow(None) };

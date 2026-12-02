@@ -2597,13 +2597,15 @@ mod tests {
     );
   }
 
-  /// Visible `Progman` / `WorkerW` / `GetShellWindow` handles.
+  /// Visible, uncloaked `Progman` / `WorkerW` / `GetShellWindow` handles.
   fn wallpaper_hwnds() -> Vec<isize> {
     use windows::Win32::{
       Foundation::HWND,
+      Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
       UI::WindowsAndMessaging::{
         GetClassNameW, GetShellWindow, GetTopWindow, GetWindow,
-        GetWindowLongPtrW, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_TOPMOST,
+        GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, GW_HWNDNEXT,
+        WS_EX_TOPMOST,
       },
     };
 
@@ -2625,19 +2627,35 @@ mod tests {
       (style & topmost) != 0
     }
 
+    fn is_cloaked(hwnd: HWND) -> bool {
+      let mut cloaked = 0u32;
+      let size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+      let hr = unsafe {
+        DwmGetWindowAttribute(
+          hwnd,
+          DWMWA_CLOAKED,
+          std::ptr::from_mut(&mut cloaked).cast(),
+          size,
+        )
+      };
+      hr.is_err() || cloaked != 0
+    }
+
     fn is_wallpaper(hwnd: HWND) -> bool {
       if hwnd.0 == 0 || is_topmost(hwnd) {
         return false;
       }
-      if hwnd == unsafe { GetShellWindow() } {
-        return true;
+      let is_shell_or_class = hwnd == unsafe { GetShellWindow() }
+        || matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW");
+      if !is_shell_or_class {
+        return false;
       }
-      matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW")
+      unsafe { IsWindowVisible(hwnd) }.as_bool() && !is_cloaked(hwnd)
     }
 
     let mut found = Vec::new();
     let shell = unsafe { GetShellWindow() };
-    if shell.0 != 0 && !is_topmost(shell) {
+    if is_wallpaper(shell) {
       found.push(shell.0);
     }
     let mut hwnd = unsafe { GetTopWindow(None) };
