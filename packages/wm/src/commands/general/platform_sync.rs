@@ -2936,6 +2936,15 @@ mod tests {
       let _ = SetWindowPos(tiled_win.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
     }
 
+    let config_path = std::env::temp_dir()
+      .join(format!("glazewm-fs-zorder-{}.yaml", uuid::Uuid::new_v4()));
+    let mut config = UserConfig::new(Some(config_path)).expect("config");
+    config.value.general.cursor_jump.enabled = false;
+    // Tool windows have no immersive application view, so cloaking
+    // fails. Hide still runs the same `SetWindowPos` z-order flags.
+    config.value.general.hide_method = HideMethod::Hide;
+    let fullscreen_container: WindowContainer = fullscreen.clone().into();
+
     let targets = [bar.hwnd.0, tiled_win.hwnd.0, fullscreen_win.hwnd.0];
     {
       let _guard = runtime.enter();
@@ -2947,14 +2956,35 @@ mod tests {
         Some(true),
         "focus gain promotes shown_on_top fullscreen"
       );
+
+      // Move focus to the tiled window and redraw while fullscreen is
+      // still topmost: redraw must defer z-order (`SWP_NOZORDER`) instead
+      // of issuing `HWND_NOTOPMOST` ahead of the focus policy.
       state.set_focused_window_for_test(Some(tiled_win.native.clone()));
+      reposition_window(
+        &fullscreen_container,
+        HideCorner::BottomRight,
+        &WindowZOrder::Normal,
+        true,
+        false,
+        false,
+        &config,
+      )
+      .expect("redraw unfocused fullscreen while topmost");
+      assert_eq!(
+        fullscreen_win.native.debug_info().is_topmost,
+        Some(true),
+        "redraw of unfocused topmost fullscreen defers z-order to focus policy"
+      );
+
+      // Now let focus policy demote fullscreen below focus and docked bar.
       sync_fullscreen_focus_policy(&mut state);
     }
     drain_replay(&runtime);
     assert_ne!(
       fullscreen_win.native.debug_info().is_topmost,
       Some(true),
-      "focus loss must not leave a replay restoring WS_EX_TOPMOST"
+      "focus loss must demote and not leave a replay restoring WS_EX_TOPMOST"
     );
     let order = gw_top_to_bottom(&targets);
     assert_above(
@@ -2974,27 +3004,9 @@ mod tests {
       "above wallpaper after focus loss",
     );
 
-    // Re-enter focus-gain through the real policy (`mark_fullscreen(true)`
-    // + `promote_fullscreen_topmost`) so Windows shell does not hold a
-    // stale unmark against the monitor-sized HWND, then move focus back to
-    // the tiled window before redraw runs.
-    state.set_focused_window_for_test(Some(fullscreen_win.native.clone()));
-    sync_fullscreen_focus_policy(&mut state);
-    assert_eq!(
-      fullscreen_win.native.debug_info().is_topmost,
-      Some(true),
-      "redraw starts while the unfocused fullscreen is still topmost; info={:?}",
-      fullscreen_win.native.debug_info()
-    );
-    state.set_focused_window_for_test(Some(tiled_win.native.clone()));
-    let config_path = std::env::temp_dir()
-      .join(format!("glazewm-fs-zorder-{}.yaml", uuid::Uuid::new_v4()));
-    let mut config = UserConfig::new(Some(config_path)).expect("config");
-    config.value.general.cursor_jump.enabled = false;
-    // Tool windows have no immersive application view, so cloaking
-    // fails. Hide still runs the same `SetWindowPos` z-order flags.
-    config.value.general.hide_method = HideMethod::Hide;
-    let fullscreen_container: WindowContainer = fullscreen.clone().into();
+    // Redraw again while already demoted: must keep fullscreen below both
+    // the focused window and the docked bar (never jump via
+    // HWND_NOTOPMOST).
     reposition_window(
       &fullscreen_container,
       HideCorner::BottomRight,
@@ -3004,14 +3016,13 @@ mod tests {
       false,
       &config,
     )
-    .expect("redraw unfocused fullscreen");
-    state.set_focused_window_for_test(Some(tiled_win.native.clone()));
+    .expect("redraw unfocused fullscreen after demote");
     sync_fullscreen_focus_policy(&mut state);
     drain_replay(&runtime);
     assert_ne!(
       fullscreen_win.native.debug_info().is_topmost,
       Some(true),
-      "policy demotes after the redraw"
+      "redraw after demote must not restore WS_EX_TOPMOST"
     );
     let order = gw_top_to_bottom(&targets);
     assert_above(
@@ -3029,29 +3040,6 @@ mod tests {
     assert_fullscreen_above_wallpaper(
       fullscreen_win.hwnd.0,
       "above wallpaper after redraw",
-    );
-    drain_replay(&runtime);
-    assert_ne!(
-      fullscreen_win.native.debug_info().is_topmost,
-      Some(true),
-      "redraw must not replay WS_EX_TOPMOST"
-    );
-    let order = gw_top_to_bottom(&targets);
-    assert_above(
-      order.as_slice(),
-      tiled_win.hwnd.0,
-      fullscreen_win.hwnd.0,
-      "focused after redraw settled",
-    );
-    assert_above(
-      order.as_slice(),
-      bar.hwnd.0,
-      fullscreen_win.hwnd.0,
-      "docked bar after redraw settled",
-    );
-    assert_fullscreen_above_wallpaper(
-      fullscreen_win.hwnd.0,
-      "above wallpaper after redraw settled",
     );
   }
 }
