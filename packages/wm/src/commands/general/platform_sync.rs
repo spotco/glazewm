@@ -1202,6 +1202,7 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn stale_window_does_not_delete_taskbar_tab_after_skipped_reposition() {
+    let _test_guard = lock_fullscreen_test();
     use std::sync::Mutex;
 
     use tokio::sync::mpsc;
@@ -1407,6 +1408,7 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn docked_edge_bar_is_excluded_from_normal_stack_reconciliation() {
+    let _test_guard = lock_fullscreen_test();
     use tokio::sync::mpsc;
     use windows::{
       core::PCWSTR,
@@ -1647,6 +1649,7 @@ mod tests {
   #[allow(clippy::too_many_lines)]
   fn reconcile_preserves_ignored_and_unrelated_topmost_windows_alongside_docked_bar(
   ) {
+    let _test_guard = lock_fullscreen_test();
     use tokio::sync::mpsc;
     use windows::{
       core::PCWSTR,
@@ -1916,12 +1919,20 @@ mod tests {
     ));
   }
 
+  static FULLSCREEN_TEST_LOCK: Mutex<()> = Mutex::new(());
   static FULLSCREEN_FOCUS_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+  fn lock_fullscreen_test() -> std::sync::MutexGuard<'static, ()> {
+    FULLSCREEN_TEST_LOCK
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
   fn record_fullscreen_focus_op(line: &str) {
-    if let Ok(mut lines) = FULLSCREEN_FOCUS_LOG.lock() {
-      lines.push(line.to_string());
-    }
+    let mut lines = FULLSCREEN_FOCUS_LOG
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    lines.push(line.to_string());
   }
 
   fn fullscreen_mark_values(hwnd: isize) -> Vec<bool> {
@@ -1929,7 +1940,7 @@ mod tests {
     let token = format!("hwnd={:#x}", hwnd as usize);
     FULLSCREEN_FOCUS_LOG
       .lock()
-      .expect("mark log")
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
       .iter()
       .filter_map(|line| {
         if !line.contains("op=mark_fullscreen") || !line.contains(&token) {
@@ -1947,7 +1958,10 @@ mod tests {
   }
 
   fn clear_fullscreen_mark_log() {
-    FULLSCREEN_FOCUS_LOG.lock().expect("mark log").clear();
+    FULLSCREEN_FOCUS_LOG
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clear();
   }
 
   /// Managed Super+F fullscreen that loses and regains focus.
@@ -2310,6 +2324,7 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn managed_fullscreen_alt_tab_releases_topmost_and_shell_mark() {
+    let _test_guard = lock_fullscreen_test();
     for shown_on_top in [false, true] {
       wm_platform::set_native_op_logger(record_fullscreen_focus_op);
       let mut fixture = FullscreenFocusFixture::new(shown_on_top);
@@ -2396,6 +2411,7 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn unowned_diff_close_restores_fullscreen_parent() {
+    let _test_guard = lock_fullscreen_test();
     use crate::{
       commands::{
         container::set_focused_descendant, window::unmanage_window_at,
@@ -2713,6 +2729,7 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn unfocused_shown_on_top_fullscreen_stays_below_focus_and_docked_bar() {
+    let _test_guard = lock_fullscreen_test();
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use tokio::sync::mpsc;
