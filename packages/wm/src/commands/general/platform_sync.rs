@@ -2597,6 +2597,78 @@ mod tests {
     );
   }
 
+  /// Visible `Progman` / `WorkerW` / `GetShellWindow` handles.
+  fn wallpaper_hwnds() -> Vec<isize> {
+    use windows::Win32::{
+      Foundation::HWND,
+      UI::WindowsAndMessaging::{
+        GetClassNameW, GetShellWindow, GetTopWindow, GetWindow,
+        GetWindowLongPtrW, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_TOPMOST,
+      },
+    };
+
+    fn class_name(hwnd: HWND) -> String {
+      let mut buffer = [0u16; 64];
+      let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+      let Ok(length) = usize::try_from(length) else {
+        return String::new();
+      };
+      if length == 0 {
+        return String::new();
+      }
+      String::from_utf16_lossy(&buffer[..length])
+    }
+
+    fn is_topmost(hwnd: HWND) -> bool {
+      let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+      let topmost = isize::try_from(WS_EX_TOPMOST.0).unwrap_or_default();
+      (style & topmost) != 0
+    }
+
+    fn is_wallpaper(hwnd: HWND) -> bool {
+      if hwnd.0 == 0 || is_topmost(hwnd) {
+        return false;
+      }
+      if hwnd == unsafe { GetShellWindow() } {
+        return true;
+      }
+      matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW")
+    }
+
+    let mut found = Vec::new();
+    let shell = unsafe { GetShellWindow() };
+    if shell.0 != 0 && !is_topmost(shell) {
+      found.push(shell.0);
+    }
+    let mut hwnd = unsafe { GetTopWindow(None) };
+    let mut guard = 0usize;
+    while hwnd.0 != 0 && guard < 10_000 {
+      if is_wallpaper(hwnd) {
+        found.push(hwnd.0);
+      }
+      hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+      guard = guard.saturating_add(1);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+  }
+
+  fn assert_fullscreen_above_wallpaper(fullscreen: isize, label: &str) {
+    let wallpaper = wallpaper_hwnds();
+    if wallpaper.is_empty() {
+      return;
+    }
+    let mut targets = wallpaper.clone();
+    targets.push(fullscreen);
+    let order = gw_top_to_bottom(&targets);
+    for shell in wallpaper {
+      if order.iter().any(|hwnd| *hwnd == shell) {
+        assert_above(order.as_slice(), fullscreen, shell, label);
+      }
+    }
+  }
+
   fn drain_replay(runtime: &tokio::runtime::Runtime) {
     use windows::Win32::UI::WindowsAndMessaging::{
       DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
@@ -2862,6 +2934,10 @@ mod tests {
       fullscreen_win.hwnd.0,
       "docked bar",
     );
+    assert_fullscreen_above_wallpaper(
+      fullscreen_win.hwnd.0,
+      "above wallpaper after focus loss",
+    );
 
     fullscreen_win
       .native
@@ -2911,6 +2987,10 @@ mod tests {
       fullscreen_win.hwnd.0,
       "docked bar after redraw",
     );
+    assert_fullscreen_above_wallpaper(
+      fullscreen_win.hwnd.0,
+      "above wallpaper after redraw",
+    );
     drain_replay(&runtime);
     assert_ne!(
       fullscreen_win.native.debug_info().is_topmost,
@@ -2929,6 +3009,10 @@ mod tests {
       bar.hwnd.0,
       fullscreen_win.hwnd.0,
       "docked bar after redraw settled",
+    );
+    assert_fullscreen_above_wallpaper(
+      fullscreen_win.hwnd.0,
+      "above wallpaper after redraw settled",
     );
   }
 }
