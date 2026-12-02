@@ -120,9 +120,10 @@ pub fn handle_window_focused(
       && state
         .foreground_is_os_close_successor(native_window, event_time_ms)
     {
-      // The close burst already chose a focus target. This foreground
-      // event is Windows activating the next normal-band window. Keep
-      // the recovery target and ask sync to focus it again.
+      // Recovery already chose a target other than this OS successor.
+      // The foreground follows the destroy tick, within the close burst.
+      // Keep that target. An earlier focus, or a different window, falls
+      // through and clears the recovery.
       state.pending_sync.queue_focus_change();
       record_focus_diagnostic(
         state,

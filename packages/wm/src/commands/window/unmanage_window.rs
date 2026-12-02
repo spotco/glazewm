@@ -218,6 +218,48 @@ mod tests {
   }
 
   #[test]
+  fn manual_focus_of_successor_before_destroy_is_preserved() {
+    use crate::diagnostic_history::{DiagnosticBody, FocusOutcome};
+
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config();
+    let scene = arrange_fullscreen_diff_scene(&mut state, shown_parent());
+    let destroy_tick = 5_000;
+    let handoff_tick = destroy_tick - 50;
+
+    handle_window_focused(
+      &scene.tiled.native(),
+      Some(handoff_tick),
+      &mut state,
+      &mut config,
+    )
+    .expect("manual focus of z-order successor");
+
+    let outcome =
+      state.diagnostic_records().iter().rev().find_map(|record| {
+        match &record.body {
+          DiagnosticBody::Focus { outcome, .. } => Some(*outcome),
+          _ => None,
+        }
+      });
+    assert!(
+      matches!(outcome, Some(FocusOutcome::ManualFocus)),
+      "the earlier successor focus is a real manual focus, got {outcome:?}"
+    );
+    assert_eq!(focused_id(&state), scene.tiled.id());
+
+    unmanage_window_at(
+      scene.diff.clone().into(),
+      Some(destroy_tick),
+      &mut state,
+    )
+    .expect("destroy after manual focus");
+
+    assert_eq!(focused_id(&state), scene.tiled.id());
+    assert_ne!(focused_id(&state), scene.fullscreen.id());
+  }
+
+  #[test]
   fn user_focus_before_close_is_preserved() {
     let (_event_loop, mut state) = test_state();
     let mut config = test_config();

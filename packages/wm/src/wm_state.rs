@@ -92,11 +92,11 @@ struct HideEchoSuppression {
 #[cfg(target_os = "windows")]
 pub(crate) const HIDE_ECHO_MAX_LEAD_MS: u32 = 5_000;
 
-/// `dwEventTime` gap that still counts as one floating-window close.
+/// `dwEventTime` gap after a destroy that still belongs to that close.
 ///
-/// Windows foregrounds the next normal-band window in the same gesture
-/// that destroys the floating window. A later user focus sits outside
-/// this window and must be kept.
+/// Windows can foreground the z-order successor in the same gesture as
+/// the destroy, or shortly after it. A foreground recorded strictly
+/// before the destroy tick is a user focus and must be kept.
 #[cfg(target_os = "windows")]
 pub(crate) const OS_CLOSE_BURST_MS: u32 = 100;
 
@@ -939,8 +939,11 @@ impl WmState {
   /// Whether `native_window` is the OS z-order fallback for an open
   /// recovery.
   ///
-  /// The event must carry a `dwEventTime` inside the close burst. A later
-  /// tick is a user focus change and is left for the caller to adopt.
+  /// Swallow only while recovery is aimed at a target other than the OS
+  /// successor, and only when this foreground follows the destroy tick
+  /// by at most [`OS_CLOSE_BURST_MS`]. An earlier tick, a different
+  /// window, or a recovery that already selected the successor is a
+  /// user focus. The caller drops the recovery in those cases.
   #[cfg(target_os = "windows")]
   pub(crate) fn foreground_is_os_close_successor(
     &self,
@@ -959,6 +962,9 @@ impl WmState {
     if successor != native_window.id() {
       return false;
     }
+    if recovery.target.id() == successor {
+      return false;
+    }
     let Some(focused) = self.focused_container() else {
       return false;
     };
@@ -971,14 +977,19 @@ impl WmState {
     let Some(event_tick) = event_time_ms else {
       return false;
     };
-    ticks_belong_to_close_burst(event_tick, recovery.armed_tick)
+    foreground_follows_destroy(recovery.armed_tick, event_tick)
   }
 
   /// Returns the MRU window to restore when this close is an OS fallback.
   ///
-  /// `None` means the current focus was not produced by the close burst.
-  /// `Some` means selection should run as if `removed` were still focused,
-  /// promoting the pre-handoff MRU window when one was recorded.
+  /// `None` means the current focus was not produced by the close gesture.
+  /// The OS emits the successor foreground and the destroy on one
+  /// `dwEventTime`. That handoff is stored as `FocusOutcome::ManualFocus`
+  /// because the destroy has not been processed yet, and it is rewritten.
+  /// A handoff on a strictly earlier tick is a real manual focus of the
+  /// successor and is kept. `Some` means selection should run as if
+  /// `removed` were still focused, promoting the pre-handoff MRU window
+  /// when one was recorded.
   #[cfg(target_os = "windows")]
   pub(crate) fn close_burst_rewrite(
     &self,
@@ -996,7 +1007,11 @@ impl WmState {
       return None;
     }
     let focus_tick = handoff.event_time_ms?;
-    if !ticks_belong_to_close_burst(destroy_tick, focus_tick) {
+    // Same tick only. `focus_tick < destroy_tick` is a manual focus that
+    // already landed on the successor. A later tick is not this gesture;
+    // a foreground that arrives after the destroy is handled by
+    // `foreground_is_os_close_successor`.
+    if focus_tick != destroy_tick {
       return None;
     }
     let focused = self.focused_container()?;
@@ -1573,15 +1588,13 @@ fn managed_owner_focus_target(
     .map(Into::into)
 }
 
-/// Whether `event_tick` and `origin_tick` are one close gesture.
+/// Whether `event_tick` is `destroy_tick` or at most [`OS_CLOSE_BURST_MS`]
+/// later.
 ///
-/// Returns true when the ticks are within [`OS_CLOSE_BURST_MS`] of each
-/// other in either direction.
+/// A tick strictly before the destroy belongs to an earlier gesture.
 #[cfg(target_os = "windows")]
-fn ticks_belong_to_close_burst(event_tick: u32, origin_tick: u32) -> bool {
-  let newer_by = event_tick.wrapping_sub(origin_tick);
-  let older_by = origin_tick.wrapping_sub(event_tick);
-  newer_by <= OS_CLOSE_BURST_MS || older_by <= OS_CLOSE_BURST_MS
+fn foreground_follows_destroy(destroy_tick: u32, event_tick: u32) -> bool {
+  event_tick.wrapping_sub(destroy_tick) <= OS_CLOSE_BURST_MS
 }
 
 #[cfg(target_os = "windows")]

@@ -289,8 +289,10 @@ fn redraw_containers(
       }
       WindowState::Fullscreen(config) if config.shown_on_top => {
         // Topmost only while this fullscreen window is the native
-        // foreground. Unfocused fullscreen stays fullscreen, but drops
-        // below docked topmost bars such as Zebar.
+        // foreground. An unfocused redraw must not pass
+        // `HWND_NOTOPMOST`: that both clears `WS_EX_TOPMOST` and raises
+        // the window to the top of the normal band. Demotion is owned
+        // by `sync_fullscreen_focus_policy`.
         #[cfg(target_os = "windows")]
         {
           if fullscreen_is_native_foreground(
@@ -1107,12 +1109,23 @@ pub(crate) fn sync_fullscreen_focus_policy(state: &mut WmState) {
       let is_topmost =
         window.native().debug_info().is_topmost == Some(true);
       if is_topmost != topmost {
-        let z_order = if topmost {
-          WindowZOrder::TopMost
+        let result = if topmost {
+          window.native().promote_fullscreen_topmost()
         } else {
-          WindowZOrder::Normal
+          let props =
+            window.monitor().map(|monitor| monitor.native_properties());
+          let empty = Rect::from_ltrb(0, 0, 0, 0);
+          let (bounds, working_area) = props
+            .as_ref()
+            .map(|props| (&props.bounds, &props.working_area))
+            .unwrap_or((&empty, &empty));
+          window.native().demote_fullscreen_below(
+            bounds,
+            working_area,
+            foreground_id,
+          )
         };
-        if let Err(err) = window.native().set_z_order(&z_order) {
+        if let Err(err) = result {
           tracing::warn!("Failed to update fullscreen z-order: {err}");
         }
       }
@@ -2549,6 +2562,375 @@ mod tests {
       }
     }
   }
+
+  fn gw_top_to_bottom(targets: &[isize]) -> Vec<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+      GetTopWindow, GetWindow, GW_HWNDNEXT,
+    };
+
+    let mut order = Vec::new();
+    let mut hwnd = unsafe { GetTopWindow(None) };
+    let mut guard = 0usize;
+    while hwnd.0 != 0 && guard < 10_000 {
+      if targets.contains(&hwnd.0) {
+        order.push(hwnd.0);
+      }
+      hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+      guard = guard.saturating_add(1);
+    }
+    order
+  }
+
+  fn assert_above(
+    order: &[isize],
+    above: isize,
+    below: isize,
+    label: &str,
+  ) {
+    let above_at = order.iter().position(|hwnd| *hwnd == above);
+    let below_at = order.iter().position(|hwnd| *hwnd == below);
+    assert!(
+      above_at.is_some_and(|above_at| {
+        below_at.is_some_and(|below_at| above_at < below_at)
+      }),
+      "{label}: {above:#x} should be strictly above {below:#x} in {order:?}"
+    );
+  }
+
+  fn drain_replay(runtime: &tokio::runtime::Runtime) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+      DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    runtime.block_on(async {
+      tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    });
+    let mut message = MSG::default();
+    for _ in 0..100 {
+      let found =
+        unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) };
+      if !found.as_bool() {
+        break;
+      }
+      unsafe {
+        TranslateMessage(&raw const message);
+        DispatchMessageW(&raw const message);
+      }
+    }
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn unfocused_shown_on_top_fullscreen_stays_below_focus_and_docked_bar() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tokio::sync::mpsc;
+    use windows::{
+      core::PCWSTR,
+      Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::WindowsAndMessaging::{
+          CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
+          SetWindowPos, UnregisterClassW, HWND_TOP, SWP_NOACTIVATE,
+          SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW, WS_EX_NOACTIVATE,
+          WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        },
+      },
+    };
+    use wm_common::{
+      FullscreenStateConfig, GapsConfig, TilingDirection, WorkspaceConfig,
+    };
+    use wm_platform::{
+      NativeWindow, NativeWindowWindowsExt, RectDelta, WindowZOrder,
+    };
+
+    use crate::{
+      commands::{
+        container::{attach_container, set_focused_descendant},
+        monitor::add_monitor,
+      },
+      models::{
+        NativeMonitorProperties, NativeWindowProperties, NonTilingWindow,
+        TilingWindow, WindowContainer, Workspace,
+      },
+    };
+
+    static NEXT_CLASS: AtomicU64 = AtomicU64::new(1);
+
+    unsafe extern "system" fn wnd_proc(
+      hwnd: HWND,
+      msg: u32,
+      wparam: WPARAM,
+      lparam: LPARAM,
+    ) -> LRESULT {
+      DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    struct OnScreenWindow {
+      hwnd: HWND,
+      class_name: Vec<u16>,
+      native: NativeWindow,
+    }
+
+    impl OnScreenWindow {
+      fn new(name: &str, rect: &Rect) -> Self {
+        let id = NEXT_CLASS.fetch_add(1, Ordering::Relaxed);
+        let class =
+          format!("GlazeWmFsZOrder-{name}-{}-{id}", std::process::id());
+        let class_name =
+          class.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let wc = WNDCLASSW {
+          lpfnWndProc: Some(wnd_proc),
+          lpszClassName: PCWSTR(class_name.as_ptr()),
+          ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassW(&raw const wc) }, 0, "{name}");
+        let title = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let hwnd = unsafe {
+          CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_VISIBLE,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            None,
+            None,
+            None,
+            None,
+          )
+        };
+        assert_ne!(hwnd.0, 0, "{name}");
+        Self {
+          hwnd,
+          class_name,
+          native: NativeWindow::from_handle(hwnd.0),
+        }
+      }
+    }
+
+    impl Drop for OnScreenWindow {
+      fn drop(&mut self) {
+        unsafe {
+          let _ = DestroyWindow(self.hwnd);
+          let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), None);
+        }
+      }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .expect("runtime");
+    let (event_loop, dispatcher) = EventLoop::new().expect("event loop");
+    let _event_loop = event_loop;
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state =
+      crate::wm_state::WmState::new(dispatcher, event_tx, exit_tx);
+    let display = state
+      .dispatcher
+      .sorted_displays()
+      .expect("displays")
+      .into_iter()
+      .next()
+      .expect("display");
+    let mut monitor_properties =
+      NativeMonitorProperties::try_from(&display).expect("monitor");
+    let bounds = monitor_properties.bounds.clone();
+    let bar_height = 26;
+    monitor_properties.working_area = Rect::from_ltrb(
+      bounds.left,
+      bounds.top + bar_height,
+      bounds.right,
+      bounds.bottom,
+    );
+    let monitor = add_monitor(display, monitor_properties, &mut state)
+      .expect("monitor");
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "fullscreen-z-order".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    attach_container(&workspace.clone().into(), &monitor.into(), None)
+      .expect("workspace");
+
+    let bar_rect =
+      Rect::from_xy(bounds.left, bounds.top, bounds.width(), bar_height);
+    let tiled_rect = Rect::from_ltrb(
+      bounds.left,
+      bounds.top + bar_height,
+      bounds.left + (bounds.width() / 2).max(80),
+      bounds.bottom,
+    );
+    let bar = OnScreenWindow::new("dock", &bar_rect);
+    let tiled_win = OnScreenWindow::new("tiled", &tiled_rect);
+    let fullscreen_win = OnScreenWindow::new("fullscreen", &bounds);
+    let properties = |title: &str, frame: Rect| NativeWindowProperties {
+      title: title.into(),
+      class_name: "test".into(),
+      process_name: "test".into(),
+      process_path: None,
+      frame,
+      is_minimized: false,
+      is_maximized: false,
+      is_resizable: true,
+      shadow_borders: RectDelta::zero(),
+    };
+    let tiled = TilingWindow::new(
+      None,
+      tiled_win.native.clone(),
+      properties("tiled", tiled_rect.clone()),
+      None,
+      RectDelta::zero(),
+      tiled_rect,
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let fullscreen = NonTilingWindow::new(
+      None,
+      fullscreen_win.native.clone(),
+      properties("fullscreen", bounds.clone()),
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: true,
+      }),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      bounds.clone(),
+      false,
+      Vec::new(),
+      None,
+    );
+    attach_container(
+      &fullscreen.clone().into(),
+      &workspace.clone().into(),
+      None,
+    )
+    .expect("fullscreen");
+    attach_container(&tiled.clone().into(), &workspace.into(), None)
+      .expect("tiled");
+    set_focused_descendant(&fullscreen.clone().into(), None);
+    set_focused_descendant(&tiled.clone().into(), None);
+    unsafe {
+      let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+      let _ = SetWindowPos(bar.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(tiled_win.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+    }
+
+    let targets = [bar.hwnd.0, tiled_win.hwnd.0, fullscreen_win.hwnd.0];
+    {
+      let _guard = runtime.enter();
+      state
+        .set_focused_window_for_test(Some(fullscreen_win.native.clone()));
+      sync_fullscreen_focus_policy(&mut state);
+      assert_eq!(
+        fullscreen_win.native.debug_info().is_topmost,
+        Some(true),
+        "focus gain promotes shown_on_top fullscreen"
+      );
+      state.set_focused_window_for_test(Some(tiled_win.native.clone()));
+      sync_fullscreen_focus_policy(&mut state);
+    }
+    drain_replay(&runtime);
+    assert_ne!(
+      fullscreen_win.native.debug_info().is_topmost,
+      Some(true),
+      "focus loss must not leave a replay restoring WS_EX_TOPMOST"
+    );
+    let order = gw_top_to_bottom(&targets);
+    assert_above(
+      order.as_slice(),
+      tiled_win.hwnd.0,
+      fullscreen_win.hwnd.0,
+      "focused",
+    );
+    assert_above(
+      order.as_slice(),
+      bar.hwnd.0,
+      fullscreen_win.hwnd.0,
+      "docked bar",
+    );
+
+    fullscreen_win
+      .native
+      .promote_fullscreen_topmost()
+      .expect("re-promote for redraw");
+    assert_eq!(
+      fullscreen_win.native.debug_info().is_topmost,
+      Some(true),
+      "redraw starts while the unfocused fullscreen is still topmost"
+    );
+    let config_path = std::env::temp_dir()
+      .join(format!("glazewm-fs-zorder-{}.yaml", uuid::Uuid::new_v4()));
+    let mut config = UserConfig::new(Some(config_path)).expect("config");
+    config.value.general.cursor_jump.enabled = false;
+    // Tool windows have no immersive application view, so cloaking
+    // fails. Hide still runs the same `SetWindowPos` z-order flags.
+    config.value.general.hide_method = HideMethod::Hide;
+    let fullscreen_container: WindowContainer = fullscreen.clone().into();
+    reposition_window(
+      &fullscreen_container,
+      HideCorner::BottomRight,
+      &WindowZOrder::Normal,
+      true,
+      false,
+      false,
+      &config,
+    )
+    .expect("redraw unfocused fullscreen");
+    state.set_focused_window_for_test(Some(tiled_win.native.clone()));
+    sync_fullscreen_focus_policy(&mut state);
+    drain_replay(&runtime);
+    assert_ne!(
+      fullscreen_win.native.debug_info().is_topmost,
+      Some(true),
+      "policy demotes after the redraw"
+    );
+    let order = gw_top_to_bottom(&targets);
+    assert_above(
+      order.as_slice(),
+      tiled_win.hwnd.0,
+      fullscreen_win.hwnd.0,
+      "focused after redraw",
+    );
+    assert_above(
+      order.as_slice(),
+      bar.hwnd.0,
+      fullscreen_win.hwnd.0,
+      "docked bar after redraw",
+    );
+    drain_replay(&runtime);
+    assert_ne!(
+      fullscreen_win.native.debug_info().is_topmost,
+      Some(true),
+      "redraw must not replay WS_EX_TOPMOST"
+    );
+    let order = gw_top_to_bottom(&targets);
+    assert_above(
+      order.as_slice(),
+      tiled_win.hwnd.0,
+      fullscreen_win.hwnd.0,
+      "focused after redraw settled",
+    );
+    assert_above(
+      order.as_slice(),
+      bar.hwnd.0,
+      fullscreen_win.hwnd.0,
+      "docked bar after redraw settled",
+    );
+  }
 }
 
 #[allow(clippy::too_many_lines)] // The display transition and Win32
@@ -2661,7 +3043,19 @@ fn reposition_window(
       let needs_z_order_change = matches!(z_order, WindowZOrder::TopMost)
         || (window.native().debug_info().is_topmost == Some(true)
           && !preserve_z_order);
-      if preserve_z_order || !needs_z_order_change {
+      // Unfocused `shown_on_top` fullscreen is still topmost until the
+      // focus policy demotes it. `HWND_NOTOPMOST` would raise that
+      // window above the focused window and any non-topmost docked bar.
+      let defer_fullscreen_z_order = matches!(
+        window.state(),
+        WindowState::Fullscreen(config)
+          if config.shown_on_top
+            && !matches!(z_order, WindowZOrder::TopMost)
+      );
+      if preserve_z_order
+        || !needs_z_order_change
+        || defer_fullscreen_z_order
+      {
         swp_flags |= SWP_NOZORDER;
       }
 
@@ -2697,11 +3091,20 @@ fn reposition_window(
       }
 
       // Set visibility based on the hide method.
+      //
+      // An already-shown unfocused `shown_on_top` fullscreen window
+      // must not be passed to `ShowWindow`. That call is asynchronous
+      // and can be processed after the focus policy has placed the
+      // window below the focused window and docked bars, which lifts
+      // it back to the top of the normal band.
+      let skip_redundant_show = defer_fullscreen_z_order
+        && is_visible
+        && window.native().is_visible().unwrap_or(false);
       if config.value.general.hide_method == HideMethod::Cloak {
         window.native().set_cloaked(!is_visible)?;
-      } else if is_visible {
+      } else if is_visible && !skip_redundant_show {
         window.native().show()?;
-      } else {
+      } else if !is_visible {
         window.native().hide()?;
       }
     }
