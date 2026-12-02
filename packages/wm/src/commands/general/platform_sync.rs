@@ -2974,21 +2974,19 @@ mod tests {
       "above wallpaper after focus loss",
     );
 
-    for _ in 0..3 {
-      fullscreen_win
-        .native
-        .promote_fullscreen_topmost()
-        .expect("re-promote for redraw");
-      if fullscreen_win.native.debug_info().is_topmost == Some(true) {
-        break;
-      }
-      drain_replay(&runtime);
-    }
+    // Re-enter focus-gain through the real policy (`mark_fullscreen(true)`
+    // + `promote_fullscreen_topmost`) so Windows shell does not hold a
+    // stale unmark against the monitor-sized HWND, then move focus back to
+    // the tiled window before redraw runs.
+    state.set_focused_window_for_test(Some(fullscreen_win.native.clone()));
+    sync_fullscreen_focus_policy(&mut state);
     assert_eq!(
       fullscreen_win.native.debug_info().is_topmost,
       Some(true),
-      "redraw starts while the unfocused fullscreen is still topmost"
+      "redraw starts while the unfocused fullscreen is still topmost; info={:?}",
+      fullscreen_win.native.debug_info()
     );
+    state.set_focused_window_for_test(Some(tiled_win.native.clone()));
     let config_path = std::env::temp_dir()
       .join(format!("glazewm-fs-zorder-{}.yaml", uuid::Uuid::new_v4()));
     let mut config = UserConfig::new(Some(config_path)).expect("config");
