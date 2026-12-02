@@ -239,7 +239,7 @@ mod tests {
       state.diagnostic_records().iter().rev().find_map(|record| {
         match &record.body {
           DiagnosticBody::Focus { outcome, .. } => Some(*outcome),
-          _ => None,
+          DiagnosticBody::ZOrderReconcile { .. } => None,
         }
       });
     assert!(

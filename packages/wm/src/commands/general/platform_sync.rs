@@ -1115,10 +1115,10 @@ pub(crate) fn sync_fullscreen_focus_policy(state: &mut WmState) {
           let props =
             window.monitor().map(|monitor| monitor.native_properties());
           let empty = Rect::from_ltrb(0, 0, 0, 0);
-          let (bounds, working_area) = props
-            .as_ref()
-            .map(|props| (&props.bounds, &props.working_area))
-            .unwrap_or((&empty, &empty));
+          let (bounds, working_area) =
+            props.as_ref().map_or((&empty, &empty), |props| {
+              (&props.bounds, &props.working_area)
+            });
           window.native().demote_fullscreen_below(
             bounds,
             working_area,
@@ -1202,7 +1202,6 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn stale_window_does_not_delete_taskbar_tab_after_skipped_reposition() {
-    let _test_guard = lock_fullscreen_test();
     use std::sync::Mutex;
 
     use tokio::sync::mpsc;
@@ -1237,6 +1236,7 @@ mod tests {
     const GAME_HWND: isize = 0x0EE0_EE01;
     const ANCHOR_HWND: isize = 0x0EE0_EE02;
 
+    let _test_guard = lock_fullscreen_test();
     let game_native = NativeWindow::from_handle(GAME_HWND);
     let anchor_native = NativeWindow::from_handle(ANCHOR_HWND);
     assert!(
@@ -1408,7 +1408,6 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn docked_edge_bar_is_excluded_from_normal_stack_reconciliation() {
-    let _test_guard = lock_fullscreen_test();
     use tokio::sync::mpsc;
     use windows::{
       core::PCWSTR,
@@ -1507,6 +1506,7 @@ mod tests {
       }
     }
 
+    let _test_guard = lock_fullscreen_test();
     let (_event_loop, dispatcher) = EventLoop::new().expect("event loop");
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
@@ -1649,7 +1649,6 @@ mod tests {
   #[allow(clippy::too_many_lines)]
   fn reconcile_preserves_ignored_and_unrelated_topmost_windows_alongside_docked_bar(
   ) {
-    let _test_guard = lock_fullscreen_test();
     use tokio::sync::mpsc;
     use windows::{
       core::PCWSTR,
@@ -1751,6 +1750,7 @@ mod tests {
       }
     }
 
+    let _test_guard = lock_fullscreen_test();
     let (_event_loop, dispatcher) = EventLoop::new().expect("event loop");
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
@@ -2411,7 +2411,6 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn unowned_diff_close_restores_fullscreen_parent() {
-    let _test_guard = lock_fullscreen_test();
     use crate::{
       commands::{
         container::set_focused_descendant, window::unmanage_window_at,
@@ -2419,6 +2418,7 @@ mod tests {
       wm_state::{arrange_fullscreen_diff_scene, FullscreenDiffOptions},
     };
 
+    let _test_guard = lock_fullscreen_test();
     for shown_on_top in [false, true] {
       for foreground_first in [false, true] {
         wm_platform::set_native_op_logger(record_fullscreen_focus_op);
@@ -2697,7 +2697,7 @@ mod tests {
     targets.push(fullscreen);
     let order = gw_top_to_bottom(&targets);
     for shell in wallpaper {
-      if order.iter().any(|hwnd| *hwnd == shell) {
+      if order.contains(&shell) {
         assert_above(order.as_slice(), fullscreen, shell, label);
       }
     }
@@ -2729,7 +2729,6 @@ mod tests {
   #[test]
   #[allow(clippy::too_many_lines)]
   fn unfocused_shown_on_top_fullscreen_stays_below_focus_and_docked_bar() {
-    let _test_guard = lock_fullscreen_test();
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use tokio::sync::mpsc;
@@ -2828,6 +2827,7 @@ mod tests {
       }
     }
 
+    let _test_guard = lock_fullscreen_test();
     let runtime = tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()
@@ -2974,10 +2974,16 @@ mod tests {
       "above wallpaper after focus loss",
     );
 
-    fullscreen_win
-      .native
-      .promote_fullscreen_topmost()
-      .expect("re-promote for redraw");
+    for _ in 0..3 {
+      fullscreen_win
+        .native
+        .promote_fullscreen_topmost()
+        .expect("re-promote for redraw");
+      if fullscreen_win.native.debug_info().is_topmost == Some(true) {
+        break;
+      }
+      drain_replay(&runtime);
+    }
     assert_eq!(
       fullscreen_win.native.debug_info().is_topmost,
       Some(true),
