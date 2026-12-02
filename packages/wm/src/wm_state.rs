@@ -140,6 +140,20 @@ pub struct WmState {
   /// otherwise skip the repair.
   startup_z_order_pending: bool,
 
+  /// Latest native foreground accepted by a focus event or focus sync.
+  ///
+  /// Fullscreen shell marking and `shown_on_top` z-order follow this
+  /// window. It is cleared when focus is reset to the desktop.
+  #[cfg(target_os = "windows")]
+  native_foreground: Option<WindowId>,
+
+  /// Last successful `mark_fullscreen` value for a managed window.
+  ///
+  /// Avoids repeating the shell call when focus changes among other
+  /// windows. Entries are dropped when the window leaves the tree.
+  #[cfg(target_os = "windows")]
+  pub(crate) fullscreen_shell_marked: HashMap<WindowId, bool>,
+
   /// Ignored window that currently owns native foreground.
   ///
   /// Logical focus stays on the last managed container. While this is
@@ -204,6 +218,10 @@ impl WmState {
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),
       startup_z_order_pending: false,
+      #[cfg(target_os = "windows")]
+      native_foreground: None,
+      #[cfg(target_os = "windows")]
+      fullscreen_shell_marked: HashMap::new(),
       ignored_native_foreground: None,
       #[cfg(test)]
       test_focused_window: None,
@@ -1113,6 +1131,33 @@ impl WmState {
     native_window: Option<NativeWindow>,
   ) {
     self.test_focused_window = native_window;
+  }
+
+  /// Native foreground used for fullscreen shell and topmost updates.
+  ///
+  /// Tests pin this with `set_focused_window_for_test` because synthetic
+  /// windows are not the OS foreground.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn observed_native_foreground_id(&self) -> Option<WindowId> {
+    #[cfg(test)]
+    if let Some(window) = &self.test_focused_window {
+      return Some(window.id());
+    }
+    self.native_foreground
+  }
+
+  /// Records the native window that just became foreground.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn note_native_foreground(&mut self, window_id: WindowId) {
+    self.native_foreground = Some(window_id);
+  }
+
+  /// Clears the recorded native foreground.
+  ///
+  /// Used when focus is reset to the desktop.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn clear_native_foreground(&mut self) {
+    self.native_foreground = None;
   }
 
   /// Best-effort: manage any currently visible top-level windows that are

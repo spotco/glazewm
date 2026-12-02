@@ -69,6 +69,7 @@ pub fn handle_window_focused(
       crate::diagnostic_history::FocusOutcome::IgnoredSuspend,
       None,
     );
+    accept_native_foreground(state, native_window);
     return Ok(());
   }
 
@@ -104,6 +105,7 @@ pub fn handle_window_focused(
       crate::diagnostic_history::FocusOutcome::UnknownForeground,
       None,
     );
+    accept_native_foreground(state, native_window);
     return Ok(());
   }
 
@@ -146,6 +148,7 @@ pub fn handle_window_focused(
           Some(&window),
         );
       }
+      accept_native_foreground(state, native_window);
       return Ok(());
     }
 
@@ -224,9 +227,27 @@ pub fn handle_window_focused(
       },
       Some(&window),
     );
+    accept_native_foreground(state, native_window);
   }
 
   Ok(())
+}
+
+/// Applies fullscreen shell and topmost policy for an accepted focus.
+///
+/// Hide-echo foreground events are not accepted. They must not clear the
+/// shell mark of the window that is still focused.
+fn accept_native_foreground(
+  state: &mut WmState,
+  native_window: &NativeWindow,
+) {
+  #[cfg(target_os = "windows")]
+  {
+    state.note_native_foreground(native_window.id());
+    crate::commands::general::sync_fullscreen_focus_policy(state);
+  }
+  #[cfg(not(target_os = "windows"))]
+  let _ = (state, native_window);
 }
 
 fn record_focus_diagnostic(

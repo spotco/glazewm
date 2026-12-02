@@ -1302,6 +1302,10 @@ impl NativeWindow {
     fullscreen: bool,
   ) -> crate::Result<()> {
     timed_native_op(self.hwnd(), "mark_fullscreen", || {
+      log_native_op(&format!(
+        "native-op detail hwnd={} op=mark_fullscreen fullscreen={fullscreen}",
+        hwnd_token(self.hwnd())
+      ));
       self.mark_fullscreen_inner(fullscreen)
     })
   }

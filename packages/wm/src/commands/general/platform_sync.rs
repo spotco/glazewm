@@ -91,6 +91,9 @@ pub fn platform_sync(
   #[cfg(target_os = "windows")]
   state.finish_hide_echo(wm_platform::foreground_event_tick());
 
+  #[cfg(target_os = "windows")]
+  sync_fullscreen_focus_policy(state);
+
   state.pending_sync.clear();
 
   Ok(())
@@ -120,6 +123,8 @@ fn sync_focus(
     } else {
       tracing::debug!("Setting focus to window: {window}");
     }
+    #[cfg(target_os = "windows")]
+    state.note_native_foreground(window.native().id());
     window.native().focus()
   } else {
     if verbose_z_order_enabled() {
@@ -127,6 +132,8 @@ fn sync_focus(
     } else {
       tracing::debug!("Setting focus to the desktop window.");
     }
+    #[cfg(target_os = "windows")]
+    state.clear_native_foreground();
     state.dispatcher.reset_focus()
   };
 
@@ -281,7 +288,25 @@ fn redraw_containers(
         WindowZOrder::TopMost
       }
       WindowState::Fullscreen(config) if config.shown_on_top => {
-        WindowZOrder::TopMost
+        // Topmost only while this fullscreen window is the native
+        // foreground. Unfocused fullscreen stays fullscreen, but drops
+        // below docked topmost bars such as Zebar.
+        #[cfg(target_os = "windows")]
+        {
+          if fullscreen_is_native_foreground(
+            window,
+            state.observed_native_foreground_id(),
+          ) {
+            WindowZOrder::TopMost
+          } else {
+            WindowZOrder::Normal
+          }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+          let _ = (config, window);
+          WindowZOrder::TopMost
+        }
       }
       _ if should_bring_to_front => {
         let focused_descendant = workspace
@@ -360,27 +385,9 @@ fn redraw_containers(
       tracing::warn!("Failed to set window position: {}", err);
     }
 
-    // Whether the window is either transitioning to or from fullscreen.
-    // TODO: This check can be improved since `prev_state` can be
-    // fullscreen without it needing to be marked as not fullscreen.
-    #[cfg(target_os = "windows")]
-    {
-      let is_transitioning_fullscreen =
-        match (window.prev_state(), window.state()) {
-          (Some(_), WindowState::Fullscreen(s)) if !s.maximized => true,
-          (Some(WindowState::Fullscreen(_)), _) => true,
-          _ => false,
-        };
-
-      if is_transitioning_fullscreen {
-        if let Err(err) = window.native().mark_fullscreen(matches!(
-          window.state(),
-          WindowState::Fullscreen(_)
-        )) {
-          tracing::warn!("Failed to mark window as fullscreen: {}", err);
-        }
-      }
-    }
+    // Shell fullscreen marking follows native focus in
+    // `sync_fullscreen_focus_policy`. A redraw must not re-mark an
+    // unfocused fullscreen window.
 
     // Skip setting taskbar visibility if the window is hidden (has no
     // effect). Since cloaked windows are normally always visible in the
@@ -973,9 +980,158 @@ impl NormalZOrderLayer {
   }
 }
 
+/// Whether a managed fullscreen window is the active fullscreen app.
+///
+/// The window must be shown on a displayed workspace and be the native
+/// foreground. Logical focus alone is not enough: Alt-Tab to an ignored
+/// or unknown window leaves WM focus unchanged.
+#[cfg(target_os = "windows")]
+fn fullscreen_is_native_foreground(
+  window: &WindowContainer,
+  foreground_id: Option<WindowId>,
+) -> bool {
+  matches!(
+    window.display_state(),
+    DisplayState::Showing | DisplayState::Shown
+  ) && window
+    .workspace()
+    .is_some_and(|workspace| workspace.is_displayed())
+    && foreground_id == Some(window.native().id())
+}
+
+#[cfg(target_os = "windows")]
+enum ShellFullscreen {
+  /// Window identity is stale. Leave the shell mark alone.
+  Skip,
+  /// Non-maximized fullscreen. `true` only while it is foreground.
+  Mark(bool),
+  /// Not a shell-fullscreen window. Clear a mark this WM applied.
+  Clear,
+}
+
+/// Shell mark for one managed window.
+#[cfg(target_os = "windows")]
+fn shell_fullscreen_target(
+  window: &WindowContainer,
+  foreground_id: Option<WindowId>,
+) -> ShellFullscreen {
+  if !window.native().identity_is_current() {
+    return ShellFullscreen::Skip;
+  }
+
+  match window.state() {
+    WindowState::Fullscreen(config) if !config.maximized => {
+      ShellFullscreen::Mark(fullscreen_is_native_foreground(
+        window,
+        foreground_id,
+      ))
+    }
+    _ => ShellFullscreen::Clear,
+  }
+}
+
+/// `WS_EX_TOPMOST` desired for a `shown_on_top` fullscreen window.
+///
+/// Returns `None` when this window's topmost bit is not owned by the
+/// fullscreen focus policy.
+#[cfg(target_os = "windows")]
+fn fullscreen_topmost_target(
+  window: &WindowContainer,
+  foreground_id: Option<WindowId>,
+) -> Option<bool> {
+  if !window.native().identity_is_current() {
+    return None;
+  }
+
+  let WindowState::Fullscreen(config) = window.state() else {
+    return None;
+  };
+  if !config.shown_on_top {
+    return None;
+  }
+
+  Some(fullscreen_is_native_foreground(window, foreground_id))
+}
+
+/// Syncs shell fullscreen marking and topmost z-order to native focus.
+///
+/// Managed `WindowState::Fullscreen` keeps its state and geometry when
+/// focus leaves. Non-maximized fullscreen is passed to `mark_fullscreen`
+/// only while it is the native foreground, so the shell stops treating an
+/// unfocused window as the active fullscreen app. `shown_on_top`
+/// fullscreen drops `WS_EX_TOPMOST` while unfocused and regains it when
+/// focused. These windows stay outside the normal-band reconciler.
+#[cfg(target_os = "windows")]
+pub(crate) fn sync_fullscreen_focus_policy(state: &mut WmState) {
+  let foreground_id = state.observed_native_foreground_id();
+  let windows = state.windows();
+  let mut seen = std::collections::HashSet::new();
+
+  for window in windows {
+    let id = window.native().id();
+    seen.insert(id);
+
+    match shell_fullscreen_target(&window, foreground_id) {
+      ShellFullscreen::Skip => {}
+      ShellFullscreen::Mark(marked) => {
+        if state.fullscreen_shell_marked.get(&id) != Some(&marked) {
+          match window.native().mark_fullscreen(marked) {
+            Ok(()) => {
+              state.fullscreen_shell_marked.insert(id, marked);
+            }
+            Err(err) => {
+              tracing::warn!("Failed to mark window as fullscreen: {err}");
+            }
+          }
+        }
+      }
+      ShellFullscreen::Clear => {
+        if state.fullscreen_shell_marked.get(&id) == Some(&true) {
+          match window.native().mark_fullscreen(false) {
+            Ok(()) => {
+              state.fullscreen_shell_marked.insert(id, false);
+            }
+            Err(err) => {
+              tracing::warn!(
+                "Failed to unmark window as fullscreen: {err}"
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if let Some(topmost) =
+      fullscreen_topmost_target(&window, foreground_id)
+    {
+      let is_topmost =
+        window.native().debug_info().is_topmost == Some(true);
+      if is_topmost != topmost {
+        let z_order = if topmost {
+          WindowZOrder::TopMost
+        } else {
+          WindowZOrder::Normal
+        };
+        if let Err(err) = window.native().set_z_order(&z_order) {
+          tracing::warn!("Failed to update fullscreen z-order: {err}");
+        }
+      }
+    }
+  }
+
+  state
+    .fullscreen_shell_marked
+    .retain(|window_id, _| seen.contains(window_id));
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
+  use std::sync::Mutex;
+
+  use wm_platform::EventLoop;
+
   use super::*;
+  use crate::events::handle_window_focused;
 
   #[test]
   fn managed_normal_band_selection_excludes_nonvisible_stale_and_topmost_intent(
@@ -1745,6 +1901,476 @@ mod tests {
       &bounds,
       &bounds,
     ));
+  }
+
+  static FULLSCREEN_FOCUS_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+  fn record_fullscreen_focus_op(line: &str) {
+    if let Ok(mut lines) = FULLSCREEN_FOCUS_LOG.lock() {
+      lines.push(line.to_string());
+    }
+  }
+
+  fn fullscreen_mark_values(hwnd: isize) -> Vec<bool> {
+    #[allow(clippy::cast_sign_loss)]
+    let token = format!("hwnd={:#x}", hwnd as usize);
+    FULLSCREEN_FOCUS_LOG
+      .lock()
+      .expect("mark log")
+      .iter()
+      .filter_map(|line| {
+        if !line.contains("op=mark_fullscreen") || !line.contains(&token) {
+          return None;
+        }
+        if line.contains("fullscreen=true") {
+          Some(true)
+        } else if line.contains("fullscreen=false") {
+          Some(false)
+        } else {
+          None
+        }
+      })
+      .collect()
+  }
+
+  fn clear_fullscreen_mark_log() {
+    FULLSCREEN_FOCUS_LOG.lock().expect("mark log").clear();
+  }
+
+  /// Managed Super+F fullscreen that loses and regains focus.
+  ///
+  /// `shown_on_top` selects the topmost half of the scenario. Both values
+  /// keep `WindowState::Fullscreen` and the native frame.
+  struct FullscreenFocusFixture {
+    state: WmState,
+    config: UserConfig,
+    workspace_name: String,
+    fullscreen: crate::models::NonTilingWindow,
+    tiled: crate::models::TilingWindow,
+    floating: crate::models::NonTilingWindow,
+    other: crate::models::TilingWindow,
+    ignored: crate::test_utils::TestNativeWindow,
+    unknown: crate::test_utils::TestNativeWindow,
+    frame: Rect,
+    shown_on_top: bool,
+    // Keeps the real HWNDs alive for the fixture lifetime.
+    _natives: Vec<crate::test_utils::TestNativeWindow>,
+    _event_loop: EventLoop,
+  }
+
+  impl FullscreenFocusFixture {
+    #[allow(clippy::too_many_lines)]
+    fn new(shown_on_top: bool) -> Self {
+      use tokio::sync::mpsc;
+      use wm_common::{
+        FloatingStateConfig, FullscreenStateConfig, GapsConfig,
+        TilingDirection, WorkspaceConfig,
+      };
+      use wm_platform::{NativeWindowWindowsExt, RectDelta};
+
+      use crate::{
+        commands::{
+          container::{attach_container, set_focused_descendant},
+          monitor::add_monitor,
+        },
+        models::{
+          NativeMonitorProperties, NativeWindowProperties,
+          NonTilingWindow, TilingWindow, Workspace,
+        },
+      };
+
+      let (event_loop, dispatcher) = EventLoop::new().expect("event loop");
+      let (event_tx, _event_rx) = mpsc::unbounded_channel();
+      let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+      let mut state =
+        crate::wm_state::WmState::new(dispatcher, event_tx, exit_tx);
+
+      let display = state
+        .dispatcher
+        .sorted_displays()
+        .expect("displays")
+        .into_iter()
+        .next()
+        .expect("display");
+      let monitor_properties =
+        NativeMonitorProperties::try_from(&display).expect("monitor");
+      let monitor =
+        add_monitor(display, monitor_properties.clone(), &mut state)
+          .expect("attach monitor");
+
+      let workspace = Workspace::new(
+        WorkspaceConfig {
+          name: format!("fullscreen-focus-{shown_on_top}"),
+          display_name: None,
+          bind_to_monitor: None,
+          keep_alive: true,
+        },
+        GapsConfig::default(),
+        TilingDirection::Horizontal,
+      );
+      attach_container(&workspace.clone().into(), &monitor.into(), None)
+        .expect("attach workspace");
+
+      let mut other_props = monitor_properties;
+      other_props.device_name = "GLAZEWM-TEST-MONITOR-2".into();
+      other_props.handle = 0x7FFF_0002;
+      let shift = other_props.bounds.width().saturating_add(200);
+      other_props.bounds.left =
+        other_props.bounds.left.saturating_add(shift);
+      other_props.bounds.right =
+        other_props.bounds.right.saturating_add(shift);
+      other_props.working_area.left =
+        other_props.working_area.left.saturating_add(shift);
+      other_props.working_area.right =
+        other_props.working_area.right.saturating_add(shift);
+      let other_monitor = add_monitor(
+        wm_platform::Display::from_raw_handle_for_test(other_props.handle),
+        other_props,
+        &mut state,
+      )
+      .expect("attach second monitor");
+      let other_workspace = Workspace::new(
+        WorkspaceConfig {
+          name: format!("other-monitor-{shown_on_top}"),
+          display_name: None,
+          bind_to_monitor: None,
+          keep_alive: true,
+        },
+        GapsConfig::default(),
+        TilingDirection::Horizontal,
+      );
+      attach_container(
+        &other_workspace.clone().into(),
+        &other_monitor.into(),
+        None,
+      )
+      .expect("attach other workspace");
+
+      let fullscreen_native = crate::test_utils::TestNativeWindow::new();
+      let tiled_native = crate::test_utils::TestNativeWindow::new();
+      let floating_native = crate::test_utils::TestNativeWindow::new();
+      let other_native = crate::test_utils::TestNativeWindow::new();
+      let ignored = crate::test_utils::TestNativeWindow::new();
+      let unknown = crate::test_utils::TestNativeWindow::new();
+
+      let properties = |title: &str| NativeWindowProperties {
+        title: title.into(),
+        class_name: "test".into(),
+        process_name: "test".into(),
+        process_path: None,
+        frame: Rect::from_xy(-32_000, -32_000, 160, 100),
+        is_minimized: false,
+        is_maximized: false,
+        is_resizable: true,
+        shadow_borders: RectDelta::zero(),
+      };
+      let placement = Rect::from_xy(-32_000, -32_000, 160, 100);
+      let fullscreen = NonTilingWindow::new(
+        None,
+        fullscreen_native.native().clone(),
+        properties("fullscreen"),
+        WindowState::Fullscreen(FullscreenStateConfig {
+          maximized: false,
+          shown_on_top,
+        }),
+        Some(WindowState::Tiling),
+        RectDelta::zero(),
+        None,
+        placement.clone(),
+        false,
+        Vec::new(),
+        None,
+      );
+      let tiled = TilingWindow::new(
+        None,
+        tiled_native.native().clone(),
+        properties("tiled"),
+        None,
+        RectDelta::zero(),
+        placement.clone(),
+        false,
+        GapsConfig::default(),
+        Vec::new(),
+        None,
+      );
+      let floating = NonTilingWindow::new(
+        None,
+        floating_native.native().clone(),
+        properties("floating"),
+        WindowState::Floating(FloatingStateConfig::default()),
+        Some(WindowState::Tiling),
+        RectDelta::zero(),
+        None,
+        placement.clone(),
+        false,
+        Vec::new(),
+        None,
+      );
+      let other = TilingWindow::new(
+        None,
+        other_native.native().clone(),
+        properties("other-monitor"),
+        None,
+        RectDelta::zero(),
+        placement,
+        false,
+        GapsConfig::default(),
+        Vec::new(),
+        None,
+      );
+      attach_container(
+        &fullscreen.clone().into(),
+        &workspace.clone().into(),
+        None,
+      )
+      .expect("attach fullscreen");
+      attach_container(
+        &tiled.clone().into(),
+        &workspace.clone().into(),
+        None,
+      )
+      .expect("attach tiled");
+      attach_container(
+        &floating.clone().into(),
+        &workspace.clone().into(),
+        None,
+      )
+      .expect("attach floating");
+      attach_container(
+        &other.clone().into(),
+        &other_workspace.into(),
+        None,
+      )
+      .expect("attach other monitor window");
+      set_focused_descendant(&fullscreen.clone().into(), None);
+      state.ignored_windows.push(ignored.native().clone());
+      state.pending_sync.clear();
+
+      let config_path = std::env::temp_dir().join(format!(
+        "glazewm-fullscreen-focus-{shown_on_top}-{}.yaml",
+        uuid::Uuid::new_v4()
+      ));
+      let mut config =
+        UserConfig::new(Some(config_path)).expect("test config");
+      config.value.general.cursor_jump.enabled = false;
+      for effect in [
+        &mut config.value.window_effects.focused_window,
+        &mut config.value.window_effects.other_windows,
+      ] {
+        effect.border.enabled = false;
+        effect.hide_title_bar.enabled = false;
+        effect.corner_style.enabled = false;
+        effect.transparency.enabled = false;
+      }
+
+      // Super+F has already marked the shell and, when requested, raised
+      // the window above ordinary topmost bars.
+      fullscreen
+        .native()
+        .mark_fullscreen(true)
+        .expect("seed shell fullscreen");
+      if shown_on_top {
+        fullscreen
+          .native()
+          .set_z_order(&WindowZOrder::TopMost)
+          .expect("seed topmost");
+      }
+      let frame = fullscreen
+        .native()
+        .debug_info()
+        .frame
+        .expect("fullscreen frame");
+
+      Self {
+        state,
+        config,
+        workspace_name: workspace.config().name,
+        fullscreen,
+        tiled,
+        floating,
+        other,
+        ignored,
+        unknown,
+        frame,
+        shown_on_top,
+        _natives: vec![
+          fullscreen_native,
+          tiled_native,
+          floating_native,
+          other_native,
+        ],
+        _event_loop: event_loop,
+      }
+    }
+
+    fn focus(&mut self, native: &wm_platform::NativeWindow, label: &str) {
+      self.state.set_focused_window_for_test(Some(native.clone()));
+      clear_fullscreen_mark_log();
+      handle_window_focused(
+        native,
+        None,
+        &mut self.state,
+        &mut self.config,
+      )
+      .unwrap_or_else(|err| panic!("{label}: {err}"));
+      assert!(
+        !self.state.pending_sync.needs_focus_update(),
+        "{label}: alt-tab must not queue a focus steal"
+      );
+      platform_sync(&mut self.state, &self.config)
+        .unwrap_or_else(|err| panic!("{label} sync: {err}"));
+    }
+
+    fn assert_fullscreen_preserved(&self, label: &str) {
+      assert_eq!(
+        self.fullscreen.state(),
+        WindowState::Fullscreen(wm_common::FullscreenStateConfig {
+          maximized: false,
+          shown_on_top: self.shown_on_top,
+        }),
+        "{label}: fullscreen state must stay put"
+      );
+      assert_eq!(
+        self.fullscreen.native().debug_info().frame,
+        Some(self.frame.clone()),
+        "{label}: fullscreen geometry must stay put"
+      );
+      assert!(
+        self
+          .state
+          .workspace_by_name(&self.workspace_name)
+          .expect("workspace")
+          .is_displayed(),
+        "{label}: fullscreen workspace must stay displayed"
+      );
+      let stack = self
+        .state
+        .normal_z_order_for_workspace(
+          self
+            .state
+            .workspace_by_name(&self.workspace_name)
+            .expect("workspace")
+            .id(),
+        )
+        .unwrap_or_default();
+      assert!(
+        !stack.contains(&self.fullscreen.native().id()),
+        "{label}: fullscreen stays outside the normal band: {stack:?}"
+      );
+    }
+
+    fn assert_released(&self, label: &str) {
+      let marks = fullscreen_mark_values(self.fullscreen.native().id().0);
+      assert!(
+        marks == [false],
+        "{label}: unfocused fullscreen must be unmarked, log={marks:?} raw={:?}",
+        FULLSCREEN_FOCUS_LOG.lock().expect("mark log")
+      );
+      assert_ne!(
+        self.fullscreen.native().debug_info().is_topmost,
+        Some(true),
+        "{label}: unfocused fullscreen must not stay topmost"
+      );
+      self.assert_fullscreen_preserved(label);
+    }
+
+    fn assert_engaged(&self, label: &str) {
+      let marks = fullscreen_mark_values(self.fullscreen.native().id().0);
+      assert!(
+        marks == [true],
+        "{label}: focused fullscreen must be shell-marked, log={marks:?} raw={:?}",
+        FULLSCREEN_FOCUS_LOG.lock().expect("mark log")
+      );
+      assert_eq!(
+        self.fullscreen.native().debug_info().is_topmost,
+        Some(self.shown_on_top),
+        "{label}: topmost follows shown_on_top while focused"
+      );
+      self.assert_fullscreen_preserved(label);
+      assert_eq!(
+        self.state.focused_container().expect("focus").id(),
+        self.fullscreen.id()
+      );
+    }
+  }
+
+  #[test]
+  #[allow(clippy::too_many_lines)]
+  fn managed_fullscreen_alt_tab_releases_topmost_and_shell_mark() {
+    for shown_on_top in [false, true] {
+      wm_platform::set_native_op_logger(record_fullscreen_focus_op);
+      let mut fixture = FullscreenFocusFixture::new(shown_on_top);
+      let tag = if shown_on_top {
+        "shown_on_top"
+      } else {
+        "not_shown_on_top"
+      };
+      let tiled = fixture.tiled.native().clone();
+      let floating = fixture.floating.native().clone();
+      let other = fixture.other.native().clone();
+      let ignored = fixture.ignored.native().clone();
+      let unknown = fixture.unknown.native().clone();
+      let fullscreen = fixture.fullscreen.native().clone();
+      let fullscreen_id = fixture.fullscreen.id();
+      let tiled_id = fixture.tiled.id();
+      let floating_id = fixture.floating.id();
+      let other_id = fixture.other.id();
+
+      let transitions = [
+        ("tiled", &tiled, Some(tiled_id)),
+        ("floating", &floating, Some(floating_id)),
+        ("ignored", &ignored, None),
+        ("unknown", &unknown, None),
+        ("other-monitor", &other, Some(other_id)),
+        ("tiled-again", &tiled, Some(tiled_id)),
+      ];
+      for (name, native, focused_id) in transitions {
+        let away = format!("{tag} {name} away");
+        fixture.focus(native, &away);
+        fixture.assert_released(&away);
+        let logical_focus =
+          fixture.state.focused_container().expect("focus").id();
+        assert_eq!(
+          logical_focus,
+          focused_id.unwrap_or(fullscreen_id),
+          "{away}: logical focus"
+        );
+        if name == "other-monitor" {
+          assert_ne!(
+            fixture
+              .state
+              .focused_container()
+              .expect("focus")
+              .workspace()
+              .expect("workspace")
+              .config()
+              .name,
+            fixture.workspace_name,
+            "{away}: focus moved to the other monitor"
+          );
+        }
+        if name == "tiled" {
+          let stack = fixture
+            .state
+            .normal_z_order_for_workspace(
+              fixture
+                .state
+                .workspace_by_name(&fixture.workspace_name)
+                .expect("workspace")
+                .id(),
+            )
+            .expect("normal band after tiled focus");
+          assert!(
+            stack.contains(&tiled.id()),
+            "{away}: tiled window stays in the normal band: {stack:?}"
+          );
+        }
+
+        let back = format!("{tag} {name} back");
+        fixture.focus(&fullscreen, &back);
+        fixture.assert_engaged(&back);
+      }
+    }
   }
 }
 

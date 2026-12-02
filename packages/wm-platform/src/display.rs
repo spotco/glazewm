@@ -143,6 +143,21 @@ impl Display {
   }
 }
 
+#[cfg(target_os = "windows")]
+impl Display {
+  /// Synthetic display for tests that need another monitor in the WM tree.
+  ///
+  /// `handle` is not a live `HMONITOR`. Callers supply
+  /// `NativeMonitorProperties` and must not query the OS for this display.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn from_raw_handle_for_test(handle: isize) -> Self {
+    Self {
+      inner: crate::platform_impl::Display::new(handle),
+    }
+  }
+}
+
 /// Connection state of a display device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
