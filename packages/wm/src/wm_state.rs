@@ -901,6 +901,10 @@ impl WmState {
     self.lifecycle_focus_recovery = None;
   }
 
+  pub(crate) fn has_pending_lifecycle_focus_recovery(&self) -> bool {
+    self.lifecycle_focus_recovery.is_some()
+  }
+
   /// Records a logical focus change before focus order is updated.
   #[cfg(target_os = "windows")]
   pub(crate) fn note_focus_handoff(

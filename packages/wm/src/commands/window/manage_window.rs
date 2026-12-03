@@ -1,5 +1,8 @@
+use std::collections::VecDeque;
+
 use anyhow::Context;
 use tracing::info;
+use uuid::Uuid;
 use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
 use wm_platform::{NativeWindow, RectDelta};
 
@@ -29,6 +32,27 @@ pub fn manage_window(
     return Ok(());
   };
 
+  manage_window_with_properties(
+    native_window,
+    native_properties,
+    target_parent,
+    state,
+    config,
+  )
+}
+
+fn manage_window_with_properties(
+  native_window: NativeWindow,
+  native_properties: NativeWindowProperties,
+  target_parent: Option<Container>,
+  state: &mut WmState,
+  config: &mut UserConfig,
+) -> anyhow::Result<()> {
+  let prev_focused = state.focused_container();
+  let prev_workspace_id = prev_focused
+    .as_ref()
+    .and_then(|container| container.workspace().map(|ws| ws.id()));
+
   // Create the window instance. This may fail if the window handle has
   // already been destroyed.
   let window = try_warn!(create_window(
@@ -38,6 +62,28 @@ pub fn manage_window(
     state,
     config
   ));
+
+  // Snapshot pre-manage focus order on all ancestors of the newly attached
+  // window before `set_focused_descendant` runs. A `Manage` window rule
+  // can move the window out of its initial parent (e.g. `initial_state:
+  // tiling` + `set-floating` moving a window out of a `SplitContainer`
+  // onto the workspace, `ignore`, or `move --workspace`), and that
+  // transient tiling attachment must not leave the initial split container
+  // promoted ahead of the previously focused window (such as a fullscreen
+  // parent).
+  let initial_window_id = window.id();
+  let ancestor_focus_snapshots: Vec<(Container, Vec<Uuid>)> = window
+    .ancestors()
+    .map(|ancestor| {
+      let saved_order = ancestor
+        .borrow_child_focus_order()
+        .iter()
+        .copied()
+        .filter(|id| *id != initial_window_id)
+        .collect();
+      (ancestor, saved_order)
+    })
+    .collect();
 
   // Set the newly added window as focus descendant. This means the window
   // rules will be run as if the window is focused.
@@ -50,6 +96,19 @@ pub fn manage_window(
     state,
     config,
   )?;
+
+  let post_rule_focused = state.focused_container();
+
+  // Restore pre-manage relative focus order on surviving ancestors before
+  // applying the post-rule focus target.
+  restore_post_manage_focus(
+    &ancestor_focus_snapshots,
+    prev_focused,
+    prev_workspace_id,
+    updated_window.as_ref(),
+    post_rule_focused,
+    state,
+  );
 
   if let Some(window) = updated_window {
     state.layout_history.clear("window managed");
@@ -99,6 +158,89 @@ pub fn manage_window(
   }
 
   Ok(())
+}
+
+/// Restores pre-manage ancestor focus order and re-applies the post-rule
+/// focus target so transient tiling attachment during `Manage` rules
+/// cannot leave a split container promoted ahead of the previously focused
+/// container.
+fn restore_post_manage_focus(
+  ancestor_focus_snapshots: &[(Container, Vec<Uuid>)],
+  prev_focused: Option<Container>,
+  prev_workspace_id: Option<Uuid>,
+  updated_window: Option<&WindowContainer>,
+  post_rule_focused: Option<Container>,
+  state: &mut WmState,
+) {
+  for (ancestor, saved_order) in ancestor_focus_snapshots {
+    restore_container_focus_order(ancestor, saved_order);
+  }
+
+  if let Some(window) = updated_window {
+    let post_rule_focus_is_new_window = post_rule_focused
+      .as_ref()
+      .is_some_and(|focused| focused.id() == window.id());
+
+    if post_rule_focus_is_new_window {
+      set_focused_descendant(&window.clone().into(), None);
+    } else if let Some(focused) = post_rule_focused {
+      let moved_off_prev_workspace = prev_workspace_id.is_some()
+        && window.workspace().map(|ws| ws.id()) != prev_workspace_id;
+      let focused_on_prev_workspace = prev_workspace_id.is_some()
+        && focused.workspace().map(|ws| ws.id()) == prev_workspace_id;
+
+      if moved_off_prev_workspace && focused_on_prev_workspace {
+        // Commands like `move --workspace <other>` retain focus on the
+        // source workspace using `focus_target_after_removal`, which ran
+        // while the transient tiling split was still promoted ahead of
+        // `prev_focused`.
+        if let Some(prev_focused) =
+          prev_focused.filter(|container| !container.is_detached())
+        {
+          set_focused_descendant(&prev_focused, None);
+          if state.has_pending_lifecycle_focus_recovery() {
+            state.arm_lifecycle_focus_recovery(Some(&prev_focused));
+          }
+        } else if !focused.is_detached() {
+          set_focused_descendant(&focused, None);
+        }
+      } else if !focused.is_detached() {
+        set_focused_descendant(&focused, None);
+      }
+    }
+  } else if let Some(prev_focused) =
+    prev_focused.filter(|container| !container.is_detached())
+  {
+    set_focused_descendant(&prev_focused, None);
+  }
+}
+
+/// Restores the relative focus order of pre-existing children on
+/// `container` while preserving any newly introduced children.
+fn restore_container_focus_order(
+  container: &Container,
+  saved_order: &[Uuid],
+) {
+  if container.is_detached() {
+    return;
+  }
+
+  let mut focus_order = container.borrow_child_focus_order_mut();
+  let mut restored = VecDeque::with_capacity(focus_order.len());
+
+  for id in saved_order {
+    if focus_order.contains(id) {
+      restored.push_back(*id);
+    }
+  }
+
+  for id in focus_order.iter() {
+    if !restored.contains(id) {
+      restored.push_back(*id);
+    }
+  }
+
+  *focus_order = restored;
 }
 
 /// Checks if a window is manageable and retrieves its native properties.
@@ -369,4 +511,570 @@ fn insertion_target(
     focused_workspace.clone().into(),
     focused_workspace.child_count(),
   ))
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+  use tokio::sync::mpsc;
+  use wm_common::{
+    FloatingStateConfig, FullscreenStateConfig, GapsConfig,
+    TilingDirection, WindowState, WorkspaceConfig,
+  };
+  use wm_platform::{EventLoop, Rect, RectDelta};
+
+  use super::*;
+  use crate::{
+    commands::{
+      container::attach_container, monitor::add_monitor,
+      window::unmanage_window_at,
+    },
+    events::handle_window_focused,
+    models::{NativeMonitorProperties, SplitContainer, Workspace},
+    test_utils::TestNativeWindow,
+  };
+
+  struct P4vWorkspaceScene {
+    workspace: Workspace,
+    split_terminal: SplitContainer,
+    split_tools: SplitContainer,
+    terminal: TilingWindow,
+    p4d: TilingWindow,
+    p4v: NonTilingWindow,
+    _natives: Vec<TestNativeWindow>,
+  }
+
+  fn test_state() -> (EventLoop, WmState) {
+    let (event_loop, dispatcher) = EventLoop::new().expect("event loop");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    (event_loop, WmState::new(dispatcher, event_tx, exit_tx))
+  }
+
+  fn test_config_with_rules(rules_yaml: &str) -> UserConfig {
+    let path = std::env::temp_dir().join(format!(
+      "glazewm-manage-window-test-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    let rules_block = if rules_yaml.trim().is_empty() {
+      "window_rules: []".to_string()
+    } else {
+      format!("window_rules:\n{rules_yaml}")
+    };
+    let yaml = format!(
+      "general:\n  cursor_jump:\n    enabled: false\nwindow_behavior:\n  initial_state: tiling\nworkspaces:\n  - name: '1'\n    keep_alive: true\n  - name: '2'\n    keep_alive: true\n{rules_block}\n"
+    );
+    std::fs::write(&path, yaml).expect("write test config");
+    let config = UserConfig::new(Some(path.clone())).expect("test config");
+    let _ = std::fs::remove_file(&path);
+    config
+  }
+
+  fn window_properties(
+    process_name: &str,
+    title: &str,
+    class_name: &str,
+  ) -> NativeWindowProperties {
+    NativeWindowProperties {
+      title: title.into(),
+      class_name: class_name.into(),
+      process_name: process_name.into(),
+      process_path: None,
+      frame: Rect::from_xy(100, 100, 800, 600),
+      is_minimized: false,
+      is_maximized: false,
+      is_resizable: true,
+      shadow_borders: RectDelta::zero(),
+    }
+  }
+
+  /// Arranges a workspace matching the real ASUS P4V layout:
+  /// two tiled `SplitContainer`s plus a focused fullscreen `p4v` window.
+  #[allow(clippy::too_many_lines)]
+  fn arrange_p4v_with_tiled_splits(
+    state: &mut WmState,
+    p4v_state: WindowState,
+  ) -> P4vWorkspaceScene {
+    let display = state
+      .dispatcher
+      .sorted_displays()
+      .expect("test display")
+      .into_iter()
+      .next()
+      .expect("at least one display");
+    let monitor_properties = NativeMonitorProperties::try_from(&display)
+      .expect("monitor properties");
+    let monitor = add_monitor(display, monitor_properties, state)
+      .expect("attach test monitor");
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "1".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    attach_container(&workspace.clone().into(), &monitor.into(), None)
+      .expect("attach workspace");
+
+    let split_tools = SplitContainer::new(
+      TilingDirection::Vertical,
+      GapsConfig::default(),
+    );
+    let split_terminal = SplitContainer::new(
+      TilingDirection::Vertical,
+      GapsConfig::default(),
+    );
+    let workspace_container: Container = workspace.clone().into();
+    attach_container(
+      &split_tools.clone().into(),
+      &workspace_container,
+      None,
+    )
+    .expect("attach tools split");
+    attach_container(
+      &split_terminal.clone().into(),
+      &workspace_container,
+      None,
+    )
+    .expect("attach terminal split");
+
+    let notepad_native = TestNativeWindow::new();
+    let server_native = TestNativeWindow::new();
+    let terminal_native = TestNativeWindow::new();
+    let p4v_native = TestNativeWindow::new();
+    let placement = Rect::from_xy(100, 100, 800, 600);
+
+    let notepad = TilingWindow::new(
+      None,
+      notepad_native.native().clone(),
+      window_properties("Notepad", "notes.txt", "Notepad"),
+      None,
+      RectDelta::zero(),
+      placement.clone(),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let p4d = TilingWindow::new(
+      None,
+      server_native.native().clone(),
+      window_properties(
+        "WindowsTerminal",
+        "p4d.exe",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+      ),
+      None,
+      RectDelta::zero(),
+      placement.clone(),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let terminal = TilingWindow::new(
+      None,
+      terminal_native.native().clone(),
+      window_properties(
+        "WindowsTerminal",
+        "glazewm",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+      ),
+      None,
+      RectDelta::zero(),
+      placement.clone(),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let p4v = NonTilingWindow::new(
+      None,
+      p4v_native.native().clone(),
+      window_properties("p4v", "Perforce P4V", "Qt686QWindowIcon"),
+      p4v_state,
+      Some(WindowState::Floating(FloatingStateConfig::default())),
+      RectDelta::zero(),
+      None,
+      placement,
+      false,
+      Vec::new(),
+      None,
+    );
+
+    attach_container(&notepad.into(), &split_tools.clone().into(), None)
+      .expect("attach notepad");
+    attach_container(
+      &p4d.clone().into(),
+      &split_tools.clone().into(),
+      None,
+    )
+    .expect("attach p4d");
+    attach_container(
+      &terminal.clone().into(),
+      &split_terminal.clone().into(),
+      None,
+    )
+    .expect("attach terminal");
+    attach_container(&p4v.clone().into(), &workspace_container, None)
+      .expect("attach p4v");
+
+    // Establish MRU order: p4v focused, then terminal split, then tools
+    // split.
+    set_focused_descendant(&p4d.clone().into(), None);
+    set_focused_descendant(&terminal.clone().into(), None);
+    set_focused_descendant(&p4v.clone().into(), None);
+
+    P4vWorkspaceScene {
+      workspace,
+      split_terminal,
+      split_tools,
+      terminal,
+      p4d,
+      p4v,
+      _natives: vec![
+        notepad_native,
+        server_native,
+        terminal_native,
+        p4v_native,
+      ],
+    }
+  }
+
+  fn focused_id(state: &WmState) -> uuid::Uuid {
+    state.focused_container().expect("focused container").id()
+  }
+
+  fn p4merge_set_floating_rules() -> &'static str {
+    "  - commands: ['set-floating']\n    match:\n      - window_process: { equals: 'p4merge' }"
+  }
+
+  #[test]
+  fn manage_p4merge_set_floating_rule_over_fullscreen_p4v_with_tiled_splits_restores_p4v_on_close(
+  ) {
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config_with_rules(p4merge_set_floating_rules());
+    let scene = arrange_p4v_with_tiled_splits(
+      &mut state,
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+    );
+
+    let p4merge_native = TestNativeWindow::new();
+    manage_window_with_properties(
+      p4merge_native.native().clone(),
+      window_properties(
+        "p4merge",
+        "Get-NetworkHost.ps1#1 and Get-NetworkHost.ps1 (workspace file) - Perforce P4Merge",
+        "Qt686QWindowIcon",
+      ),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("manage p4merge");
+
+    let p4merge = state
+      .window_from_native(p4merge_native.native())
+      .expect("p4merge managed");
+    assert!(
+      matches!(p4merge.state(), WindowState::Floating(_)),
+      "p4merge should be converted to floating by its Manage rule"
+    );
+    assert_eq!(focused_id(&state), p4merge.id());
+
+    let workspace_focus_order: Vec<_> = scene
+      .workspace
+      .borrow_child_focus_order()
+      .iter()
+      .copied()
+      .collect();
+    assert_eq!(
+      workspace_focus_order,
+      vec![
+        p4merge.id(),
+        scene.p4v.id(),
+        scene.split_terminal.id(),
+        scene.split_tools.id(),
+      ],
+      "transient tiling attachment during Manage must not bump the tiled split ahead of fullscreen p4v"
+    );
+
+    unmanage_window_at(p4merge, Some(1_000), &mut state)
+      .expect("close p4merge");
+
+    assert_eq!(focused_id(&state), scene.p4v.id());
+    assert_ne!(focused_id(&state), scene.terminal.id());
+    assert_ne!(focused_id(&state), scene.p4d.id());
+    assert!(matches!(scene.p4v.state(), WindowState::Fullscreen(_)));
+  }
+
+  #[test]
+  fn manage_p4merge_set_floating_rule_os_foreground_then_destroy_restores_p4v(
+  ) {
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config_with_rules(p4merge_set_floating_rules());
+    let scene = arrange_p4v_with_tiled_splits(
+      &mut state,
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+    );
+
+    let p4merge_native = TestNativeWindow::new();
+    manage_window_with_properties(
+      p4merge_native.native().clone(),
+      window_properties(
+        "p4merge",
+        "Get-NetworkHost.ps1#1 and Get-NetworkHost.ps1 (workspace file) - Perforce P4Merge",
+        "Qt686QWindowIcon",
+      ),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("manage p4merge");
+
+    let p4merge = state
+      .window_from_native(p4merge_native.native())
+      .expect("p4merge managed");
+    state.apply_normal_stack_operation(
+      scene.workspace.id(),
+      crate::normal_window_stack::StackOperation::Reconcile {
+        tiled_window_ids: vec![
+          scene.terminal.native().id(),
+          scene.p4d.native().id(),
+        ],
+        detached_window_ids: vec![p4merge.native().id()],
+        owner_by_window: std::collections::HashMap::new(),
+        native_order: vec![
+          p4merge.native().id(),
+          scene.terminal.native().id(),
+          scene.p4d.native().id(),
+        ],
+      },
+    );
+    let tick = 1_000;
+
+    // Simulate Windows activating the tiled terminal during the close
+    // burst right before P4Merge's destroy event arrives.
+    handle_window_focused(
+      &scene.terminal.native(),
+      Some(tick),
+      &mut state,
+      &mut config,
+    )
+    .expect("os close-burst foreground");
+    unmanage_window_at(p4merge, Some(tick), &mut state)
+      .expect("destroy p4merge");
+
+    assert_eq!(focused_id(&state), scene.p4v.id());
+  }
+
+  #[test]
+  fn manage_set_floating_rule_over_focused_floating_window_with_tiled_splits_restores_floating_on_close(
+  ) {
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config_with_rules(p4merge_set_floating_rules());
+    let scene = arrange_p4v_with_tiled_splits(
+      &mut state,
+      WindowState::Floating(FloatingStateConfig::default()),
+    );
+
+    let p4merge_native = TestNativeWindow::new();
+    manage_window_with_properties(
+      p4merge_native.native().clone(),
+      window_properties("p4merge", "Diff", "Qt686QWindowIcon"),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("manage p4merge");
+
+    let p4merge = state
+      .window_from_native(p4merge_native.native())
+      .expect("p4merge managed");
+    unmanage_window_at(p4merge, Some(1_000), &mut state)
+      .expect("close p4merge");
+
+    assert_eq!(focused_id(&state), scene.p4v.id());
+  }
+
+  #[test]
+  fn manage_tiling_window_without_floating_rule_keeps_tiling_split_focused(
+  ) {
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config_with_rules("");
+    let scene = arrange_p4v_with_tiled_splits(
+      &mut state,
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+    );
+
+    let editor_native = TestNativeWindow::new();
+    manage_window_with_properties(
+      editor_native.native().clone(),
+      window_properties("Code", "main.rs", "Chrome_WidgetWin_1"),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("manage tiling editor");
+
+    let editor = state
+      .window_from_native(editor_native.native())
+      .expect("editor managed");
+    assert_eq!(editor.state(), WindowState::Tiling);
+    assert_eq!(focused_id(&state), editor.id());
+    assert_eq!(
+      scene.workspace.borrow_child_focus_order().front().copied(),
+      Some(scene.split_terminal.id()),
+      "a window that remains tiling inside the split legitimately focuses that split"
+    );
+  }
+
+  #[test]
+  fn manage_ignored_window_over_fullscreen_p4v_with_tiled_splits_preserves_p4v_focus(
+  ) {
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config_with_rules(
+      "  - commands: ['ignore']\n    match:\n      - window_process: { equals: 'helper' }",
+    );
+    let scene = arrange_p4v_with_tiled_splits(
+      &mut state,
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+    );
+
+    let helper_native = TestNativeWindow::new();
+    manage_window_with_properties(
+      helper_native.native().clone(),
+      window_properties("helper", "Helper Popup", "HelperClass"),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("manage ignored helper");
+
+    assert!(state.window_from_native(helper_native.native()).is_none());
+    assert_eq!(focused_id(&state), scene.p4v.id());
+    assert_eq!(
+      scene
+        .workspace
+        .borrow_child_focus_order()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>(),
+      vec![
+        scene.p4v.id(),
+        scene.split_terminal.id(),
+        scene.split_tools.id(),
+      ]
+    );
+  }
+
+  #[test]
+  fn manage_move_to_other_workspace_rule_over_fullscreen_p4v_preserves_p4v_focus(
+  ) {
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config_with_rules(
+      "  - commands: ['move --workspace 2']\n    match:\n      - window_process: { equals: 'bg_app' }",
+    );
+    let scene = arrange_p4v_with_tiled_splits(
+      &mut state,
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+    );
+
+    let bg_native = TestNativeWindow::new();
+    manage_window_with_properties(
+      bg_native.native().clone(),
+      window_properties("bg_app", "Background Tool", "BgClass"),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("manage bg_app");
+
+    let bg_window = state
+      .window_from_native(bg_native.native())
+      .expect("bg_app managed");
+    assert_eq!(
+      bg_window.workspace().expect("bg workspace").config().name,
+      "2"
+    );
+    assert_eq!(focused_id(&state), scene.p4v.id());
+    assert_eq!(
+      scene
+        .workspace
+        .borrow_child_focus_order()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>(),
+      vec![
+        scene.p4v.id(),
+        scene.split_terminal.id(),
+        scene.split_tools.id(),
+      ]
+    );
+  }
+
+  #[test]
+  fn manage_move_and_focus_other_workspace_rule_preserves_source_workspace_order(
+  ) {
+    let (_event_loop, mut state) = test_state();
+    let mut config = test_config_with_rules(
+      "  - commands: ['move --workspace 2', 'focus --workspace 2']\n    match:\n      - window_process: { equals: 'ws2_app' }",
+    );
+    let scene = arrange_p4v_with_tiled_splits(
+      &mut state,
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+    );
+
+    let app_native = TestNativeWindow::new();
+    manage_window_with_properties(
+      app_native.native().clone(),
+      window_properties("ws2_app", "Workspace 2 App", "Ws2Class"),
+      None,
+      &mut state,
+      &mut config,
+    )
+    .expect("manage ws2_app");
+
+    let app_window = state
+      .window_from_native(app_native.native())
+      .expect("ws2_app managed");
+    assert_eq!(
+      app_window.workspace().expect("ws2 workspace").config().name,
+      "2"
+    );
+    assert_eq!(focused_id(&state), app_window.id());
+    assert_eq!(
+      scene
+        .workspace
+        .borrow_child_focus_order()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>(),
+      vec![
+        scene.p4v.id(),
+        scene.split_terminal.id(),
+        scene.split_tools.id(),
+      ]
+    );
+  }
 }
