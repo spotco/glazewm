@@ -73,11 +73,14 @@ pub(crate) struct CloseBurstRewrite {
   pub(crate) promote_mru: Option<Uuid>,
 }
 
-/// Windows moved to `Hiding` by one `platform_sync`, stamped with the
-/// foreground-event tick at the end of that sync.
+/// Hidden windows stamped with the foreground-event tick at the end of a
+/// `platform_sync` that hid something.
 ///
-/// A later `EVENT_SYSTEM_FOREGROUND` for one of these windows is the
-/// cloak echo of the switch. It is not a request to focus that workspace.
+/// The set includes windows that sync moved to `Hiding` and windows that
+/// were already `Hidden` or `Hiding`. A cloak can foreground either one.
+/// A later `EVENT_SYSTEM_FOREGROUND` for one of these windows, at or
+/// before that tick, is the cloak echo. It is not a request to focus
+/// that workspace.
 #[cfg(target_os = "windows")]
 struct HideEchoSuppression {
   native_ids: HashSet<WindowId>,
@@ -1066,17 +1069,29 @@ impl WmState {
     self.hide_echo_pending.insert(native_id);
   }
 
-  /// Stamp the windows noted since the previous call with `sync_tick_ms`.
+  /// Stamp this sync's hide with `sync_tick_ms`.
   ///
   /// An empty note leaves the previous stamp in place, so a sync that
   /// hides nothing does not drop an echo that has not been handled yet.
+  /// When this sync did hide windows, every window that is already
+  /// `Hidden` or `Hiding` is included. Cloaking can foreground one of
+  /// those as well as the window that just left the screen.
   #[cfg(target_os = "windows")]
   pub(crate) fn finish_hide_echo(&mut self, sync_tick_ms: u32) {
     if self.hide_echo_pending.is_empty() {
       return;
     }
+    let mut native_ids = std::mem::take(&mut self.hide_echo_pending);
+    for window in self.windows() {
+      if matches!(
+        window.display_state(),
+        wm_common::DisplayState::Hidden | wm_common::DisplayState::Hiding
+      ) {
+        native_ids.insert(window.native().id());
+      }
+    }
     self.hide_echo = Some(HideEchoSuppression {
-      native_ids: std::mem::take(&mut self.hide_echo_pending),
+      native_ids,
       sync_tick_ms,
     });
   }
@@ -1085,8 +1100,8 @@ impl WmState {
   /// `native_id`.
   ///
   /// Returns false when no hide has been recorded, the window was not
-  /// part of that hide, or the event is newer than the sync tick by more
-  /// than [`HIDE_ECHO_MAX_LEAD_MS`].
+  /// hidden at that sync, or `event_time_ms` is after the sync tick.
+  /// Events before the tick count only within [`HIDE_ECHO_MAX_LEAD_MS`].
   #[cfg(target_os = "windows")]
   pub(crate) fn hide_echo_matches(
     &self,

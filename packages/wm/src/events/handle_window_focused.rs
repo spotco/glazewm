@@ -893,4 +893,215 @@ mod tests {
       "a focus change after the close burst is the user's"
     );
   }
+
+  /// Switch to `brave` while `steam` is already `Hiding`.
+  ///
+  /// The Asus log bounced across three workspaces. The window just hidden
+  /// was suppressed, and the next foreground event was a workspace that
+  /// had already been hidden by an earlier sync.
+  #[allow(clippy::too_many_lines)]
+  fn brave_switch_with_steam_already_hidden() -> (
+    EventLoop,
+    WmState,
+    UserConfig,
+    crate::test_utils::TestNativeWindow,
+    u32,
+  ) {
+    let (event_loop, dispatcher) = EventLoop::new().expect("event loop");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state =
+      crate::wm_state::WmState::new(dispatcher, event_tx, exit_tx);
+
+    let display = state
+      .dispatcher
+      .sorted_displays()
+      .expect("test display")
+      .into_iter()
+      .next()
+      .expect("at least one display");
+    let monitor_properties = NativeMonitorProperties::try_from(&display)
+      .expect("monitor properties");
+    let monitor = add_monitor(display, monitor_properties, &mut state)
+      .expect("attach test monitor");
+
+    let game_workspace = workspace_named("game");
+    let brave_workspace = workspace_named("brave");
+    let steam_workspace = workspace_named("steam");
+    attach_container(
+      &game_workspace.clone().into(),
+      &monitor.clone().into(),
+      None,
+    )
+    .expect("attach game workspace");
+    attach_container(
+      &brave_workspace.clone().into(),
+      &monitor.clone().into(),
+      None,
+    )
+    .expect("attach brave workspace");
+    attach_container(
+      &steam_workspace.clone().into(),
+      &monitor.into(),
+      None,
+    )
+    .expect("attach steam workspace");
+
+    let game_native = crate::test_utils::TestNativeWindow::new();
+    let brave_native = crate::test_utils::TestNativeWindow::new();
+    let steam_native = crate::test_utils::TestNativeWindow::new();
+    let game_window = tiling_window(&game_native, "game");
+    let brave_window = tiling_window(&brave_native, "brave");
+    let steam_window = tiling_window(&steam_native, "steam");
+    attach_container(
+      &game_window.clone().into(),
+      &game_workspace.clone().into(),
+      None,
+    )
+    .expect("attach game window");
+    attach_container(
+      &brave_window.clone().into(),
+      &brave_workspace.clone().into(),
+      None,
+    )
+    .expect("attach brave window");
+    attach_container(
+      &steam_window.clone().into(),
+      &steam_workspace.clone().into(),
+      None,
+    )
+    .expect("attach steam window");
+    crate::commands::container::set_focused_descendant(
+      &game_window.clone().into(),
+      None,
+    );
+
+    let config_path = std::env::temp_dir()
+      .join(format!("glazewm-hide-echo-{}.yaml", uuid::Uuid::new_v4()));
+    let mut config =
+      UserConfig::new(Some(config_path)).expect("test config");
+    config.value.general.cursor_jump.enabled = false;
+
+    state
+      .pending_sync
+      .queue_container_to_redraw(game_workspace)
+      .queue_container_to_redraw(brave_workspace)
+      .queue_container_to_redraw(steam_workspace);
+    crate::commands::general::platform_sync(&mut state, &config)
+      .expect("hide workspaces that are not displayed");
+    assert_eq!(
+      steam_window.display_state(),
+      wm_common::DisplayState::Hiding,
+      "the third workspace is hidden before the switch under test"
+    );
+
+    crate::commands::workspace::focus_workspace(
+      crate::models::WorkspaceTarget::Name("brave".into()),
+      &mut state,
+      &config,
+    )
+    .expect("switch to brave");
+    state.pending_sync.queue_focus_change();
+    crate::commands::general::platform_sync(&mut state, &config)
+      .expect("sync the workspace switch");
+
+    assert_eq!(
+      steam_window.display_state(),
+      wm_common::DisplayState::Hiding,
+      "steam stays hidden because this switch did not show it"
+    );
+    assert_eq!(
+      game_window.display_state(),
+      wm_common::DisplayState::Hiding,
+      "leaving game hides its window"
+    );
+    let sync_tick_ms = state
+      .hide_echo_sync_tick()
+      .expect("the switch records a hide echo");
+    assert!(
+      state.hide_echo_matches(game_native.native().id(), sync_tick_ms),
+      "the window hidden by this switch is part of the echo"
+    );
+    assert_eq!(
+      focused_workspace_name(&state),
+      "brave",
+      "the switch lands on brave"
+    );
+
+    (event_loop, state, config, steam_native, sync_tick_ms)
+  }
+
+  fn workspace_named(name: &str) -> Workspace {
+    Workspace::new(
+      WorkspaceConfig {
+        name: name.into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    )
+  }
+
+  fn tiling_window(
+    native: &crate::test_utils::TestNativeWindow,
+    title: &str,
+  ) -> TilingWindow {
+    TilingWindow::new(
+      None,
+      native.native().clone(),
+      test_properties(title),
+      None,
+      RectDelta::zero(),
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    )
+  }
+
+  #[test]
+  fn cloak_echo_of_already_hidden_workspace_does_not_switch() {
+    let (_event_loop, mut state, mut config, steam_native, sync_tick_ms) =
+      brave_switch_with_steam_already_hidden();
+
+    handle_window_focused(
+      steam_native.native(),
+      Some(sync_tick_ms),
+      &mut state,
+      &mut config,
+    )
+    .expect("handle a cloak echo for an already hidden workspace");
+
+    assert_eq!(
+      focused_workspace_name(&state),
+      "brave",
+      "a foreground event for a workspace that was already hidden must not join the switch loop"
+    );
+  }
+
+  #[test]
+  fn later_focus_of_already_hidden_workspace_still_switches() {
+    let (_event_loop, mut state, mut config, steam_native, sync_tick_ms) =
+      brave_switch_with_steam_already_hidden();
+
+    let later_tick = sync_tick_ms
+      .wrapping_add(crate::wm_state::HIDE_ECHO_MAX_LEAD_MS)
+      .wrapping_add(1);
+    handle_window_focused(
+      steam_native.native(),
+      Some(later_tick),
+      &mut state,
+      &mut config,
+    )
+    .expect("handle a later focus of the already hidden workspace");
+
+    assert_eq!(
+      focused_workspace_name(&state),
+      "steam",
+      "a foreground event after the hide sync still focuses that workspace"
+    );
+  }
 }
