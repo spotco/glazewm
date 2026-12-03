@@ -403,6 +403,31 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn set_z_order(&self, zorder: &WindowZOrder) -> crate::Result<()>;
 
+  /// Promotes a `shown_on_top` fullscreen window to `HWND_TOPMOST`.
+  ///
+  /// One synchronous `SetWindowPos`. No async replay.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn promote_fullscreen_topmost(&self) -> crate::Result<()>;
+
+  /// Drops `WS_EX_TOPMOST` and places this window below non-topmost
+  /// anchors on `monitor_bounds`.
+  ///
+  /// `foreground_id` is honored when that window is non-topmost and on
+  /// the same monitor. The insert is synchronous and is not replayed.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn demote_fullscreen_below(
+    &self,
+    monitor_bounds: &Rect,
+    working_area: &Rect,
+    foreground_id: Option<WindowId>,
+  ) -> crate::Result<()>;
+
   /// Sets the visibility of the window's title bar.
   ///
   /// # Platform-specific
@@ -525,6 +550,23 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn set_z_order(&self, z_order: &WindowZOrder) -> crate::Result<()> {
     self.inner.set_z_order(z_order)
+  }
+
+  fn promote_fullscreen_topmost(&self) -> crate::Result<()> {
+    self.inner.promote_fullscreen_topmost()
+  }
+
+  fn demote_fullscreen_below(
+    &self,
+    monitor_bounds: &Rect,
+    working_area: &Rect,
+    foreground_id: Option<WindowId>,
+  ) -> crate::Result<()> {
+    self.inner.demote_fullscreen_below(
+      monitor_bounds,
+      working_area,
+      foreground_id,
+    )
   }
 
   fn set_title_bar_visibility(&self, visible: bool) -> crate::Result<()> {

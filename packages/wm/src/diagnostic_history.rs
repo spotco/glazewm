@@ -75,6 +75,9 @@ pub enum FocusOutcome {
   ManualFocus,
   /// Foreground event produced by cloaking a workspace we just hid.
   HideEcho,
+  /// Windows activated the next normal-band window while a floating
+  /// window was closing. Logical focus stays on the recovery target.
+  OsCloseFallback,
 }
 
 #[derive(Clone, Debug, Serialize)]

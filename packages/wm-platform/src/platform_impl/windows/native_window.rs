@@ -35,15 +35,16 @@ use windows::{
       WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
         GetForegroundWindow, GetLayeredWindowAttributes, GetParent,
-        GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-        IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+        GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
         SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
         SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
-        GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-        LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+        GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_BOTTOM,
+        HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+        SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_NORMAL,
         SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
         SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
@@ -1302,6 +1303,10 @@ impl NativeWindow {
     fullscreen: bool,
   ) -> crate::Result<()> {
     timed_native_op(self.hwnd(), "mark_fullscreen", || {
+      log_native_op(&format!(
+        "native-op detail hwnd={} op=mark_fullscreen fullscreen={fullscreen}",
+        hwnd_token(self.hwnd())
+      ));
       self.mark_fullscreen_inner(fullscreen)
     })
   }
@@ -1525,6 +1530,64 @@ impl NativeWindow {
       });
     }
 
+    Ok(())
+  }
+
+  /// Raises a `shown_on_top` fullscreen window with one synchronous
+  /// `SetWindowPos`.
+  ///
+  /// Does not set `SWP_ASYNCWINDOWPOS` and does not schedule a replay.
+  /// Bumps the global z-order generation so an older `set_z_order`
+  /// replay cannot put `WS_EX_TOPMOST` back.
+  pub(crate) fn promote_fullscreen_topmost(&self) -> crate::Result<()> {
+    // Invalidate in-flight `set_z_order` replays before the band change.
+    // Those replays key off this generation, while workspace reconcile
+    // uses its own counter.
+    let _generation = next_z_order_generation();
+    unsafe {
+      // SAFETY: `hwnd` is this window. The flags do not move or size it,
+      // and they do not activate it.
+      SetWindowPos(
+        self.hwnd(),
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        fullscreen_band_flags(),
+      )
+    }?;
+    Ok(())
+  }
+
+  /// Clears `WS_EX_TOPMOST` and places this fullscreen window below the
+  /// non-topmost windows that must stay above it.
+  ///
+  /// `monitor_bounds` and `working_area` describe the monitor the
+  /// fullscreen window belongs to. `foreground_id` is the native
+  /// foreground, which is used when it is non-topmost and on that
+  /// monitor. The insert is synchronous: no `SWP_ASYNCWINDOWPOS` and no
+  /// replay. A window that is still topmost after the insert is sent
+  /// through `HWND_NOTOPMOST` and then the same anchor again.
+  pub(crate) fn demote_fullscreen_below(
+    &self,
+    monitor_bounds: &Rect,
+    working_area: &Rect,
+    foreground_id: Option<WindowId>,
+  ) -> crate::Result<()> {
+    let _generation = next_z_order_generation();
+    let hwnd = self.hwnd();
+    let anchor = fullscreen_demote_anchor(
+      hwnd,
+      monitor_bounds,
+      working_area,
+      foreground_id,
+    );
+    apply_fullscreen_band_change(hwnd, anchor)?;
+    if fullscreen_demote_needs_repair(hwnd, anchor) {
+      apply_fullscreen_band_change(hwnd, HWND_NOTOPMOST)?;
+      apply_fullscreen_band_change(hwnd, anchor)?;
+    }
     Ok(())
   }
 
@@ -2560,6 +2623,295 @@ fn native_window_identity(window_id: WindowId) -> Option<WindowIdentity> {
     class_name: String::from_utf16_lossy(&class_name[..length]),
     owner_window: unsafe { GetWindow(hwnd, GW_OWNER) }.0,
   })
+}
+
+/// Flags for a fullscreen band change that must not move, size, or
+/// activate the window and must not be replayed.
+fn fullscreen_band_flags() -> SET_WINDOW_POS_FLAGS {
+  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+}
+
+/// Applies one synchronous z-order change.
+fn apply_fullscreen_band_change(
+  hwnd: HWND,
+  insert_after: HWND,
+) -> crate::Result<()> {
+  unsafe {
+    // SAFETY: `insert_after` is either a special `HWND_*` value or a
+    // live top-level window chosen by the caller. The flags do not
+    // move, size, or activate `hwnd`.
+    SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, fullscreen_band_flags())
+  }?;
+  Ok(())
+}
+
+/// Whether `anchor` is a `SetWindowPos` sentinel rather than a window.
+fn is_z_order_sentinel(anchor: HWND) -> bool {
+  anchor == HWND_BOTTOM
+    || anchor == HWND_NOTOPMOST
+    || anchor == HWND_TOP
+    || anchor == HWND_TOPMOST
+}
+
+/// Whether demotion left `hwnd` topmost or above a real anchor.
+fn fullscreen_demote_needs_repair(hwnd: HWND, anchor: HWND) -> bool {
+  if native_window_is_topmost(WindowId(hwnd.0)) {
+    return true;
+  }
+  if is_z_order_sentinel(anchor) {
+    return false;
+  }
+  !hwnd_is_strictly_below(hwnd, anchor)
+}
+
+/// Top-to-bottom top-level windows, via `GetTopWindow` / `GW_HWNDNEXT`.
+fn top_level_windows_top_to_bottom() -> Vec<HWND> {
+  let mut windows: Vec<HWND> = Vec::new();
+  // SAFETY: `None` starts at the top of the current desktop's z-order.
+  let mut hwnd = unsafe { GetTopWindow(None) };
+  while hwnd.0 != 0 && windows.len() < 10_000 {
+    if windows.iter().any(|window| window.0 == hwnd.0) {
+      break;
+    }
+    windows.push(hwnd);
+    // SAFETY: `hwnd` came from the previous z-order query.
+    hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+  }
+  windows
+}
+
+/// Screen rect of `hwnd`, when the window still exists.
+fn window_screen_rect(hwnd: HWND) -> Option<Rect> {
+  if !unsafe { IsWindow(hwnd) }.as_bool() {
+    return None;
+  }
+  let mut raw = RECT::default();
+  // SAFETY: `raw` is a writable `RECT` for this call.
+  unsafe { GetWindowRect(hwnd, std::ptr::from_mut(&mut raw).cast()) }
+    .ok()?;
+  Some(Rect::from_ltrb(raw.left, raw.top, raw.right, raw.bottom))
+}
+
+/// Whether `frame` has area inside `bounds`.
+fn frame_overlaps_rect(frame: &Rect, bounds: &Rect) -> bool {
+  frame.width() > 0
+    && frame.height() > 0
+    && frame.x_overlap(bounds) > 0
+    && frame.y_overlap(bounds) > 0
+}
+
+/// Whether `frame` sits in the monitor edge reserved outside
+/// `working_area`.
+fn frame_is_reserved_edge_strip(
+  frame: &Rect,
+  monitor_bounds: &Rect,
+  working_area: &Rect,
+) -> bool {
+  frame_overlaps_rect(frame, monitor_bounds)
+    && (frame.x_overlap(working_area) <= 0
+      || frame.y_overlap(working_area) <= 0)
+}
+
+/// Whether `hwnd` appears after `anchor` in top-to-bottom z-order.
+fn hwnd_is_strictly_below(hwnd: HWND, anchor: HWND) -> bool {
+  let mut seen_anchor = false;
+  for window in top_level_windows_top_to_bottom() {
+    if window == anchor {
+      seen_anchor = true;
+    } else if window == hwnd {
+      return seen_anchor;
+    }
+  }
+  false
+}
+
+/// Class name of `hwnd`, when `GetClassNameW` returns one.
+fn hwnd_class_name(hwnd: HWND) -> Option<String> {
+  let mut buffer = [0u16; 64];
+  // SAFETY: `buffer` is a writable UTF-16 buffer for this call.
+  let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+  let length = usize::try_from(length).ok().filter(|len| *len > 0)?;
+  Some(String::from_utf16_lossy(&buffer[..length]))
+}
+
+/// Whether `hwnd` is the desktop, wallpaper, taskbar, or another
+/// explorer shell window.
+///
+/// `CabinetWClass` and `ExploreWClass` stay eligible: those are real
+/// File Explorer windows. `Progman` and `WorkerW` are excluded by class
+/// even when the process-name lookup fails.
+fn is_shell_or_desktop_hwnd(hwnd: HWND) -> bool {
+  if hwnd.0 == 0 {
+    return false;
+  }
+  // SAFETY: both queries return well-known desktop HWNDs and have no
+  // preconditions.
+  if hwnd == unsafe { GetShellWindow() }
+    || hwnd == unsafe { GetDesktopWindow() }
+  {
+    return true;
+  }
+  if matches!(
+    hwnd_class_name(hwnd).as_deref(),
+    Some(
+      "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+  ) {
+    return true;
+  }
+  is_explorer_shell_window(&NativeWindow::new(hwnd.0))
+}
+
+/// Whether `hwnd` is the visible desktop wallpaper (`Progman` /
+/// `WorkerW` / `GetShellWindow`).
+///
+/// The taskbar is shell UI but not wallpaper. Topmost and cloaked
+/// shell windows are not the desktop surface a demoted fullscreen
+/// window must stay above.
+fn is_visible_wallpaper(hwnd: HWND) -> bool {
+  if hwnd.0 == 0 || native_window_is_topmost(WindowId(hwnd.0)) {
+    return false;
+  }
+  // SAFETY: `GetShellWindow` / `GetDesktopWindow` have no preconditions.
+  let shell_or_desktop = hwnd == unsafe { GetShellWindow() }
+    || hwnd == unsafe { GetDesktopWindow() };
+  let wallpaper_class = matches!(
+    hwnd_class_name(hwnd).as_deref(),
+    Some("Progman" | "WorkerW")
+  );
+  if !shell_or_desktop && !wallpaper_class {
+    return false;
+  }
+  // SAFETY: `hwnd` is a top-level window from the z-order walk or a
+  // shell query.
+  unsafe { IsWindowVisible(hwnd) }.as_bool() && !hwnd_is_cloaked(hwnd)
+}
+
+/// Whether DWM reports `hwnd` as cloaked.
+///
+/// A failed query is treated as cloaked so an unknown window cannot
+/// become the insert anchor.
+fn hwnd_is_cloaked(hwnd: HWND) -> bool {
+  NativeWindow::new(hwnd.0).is_cloaked().unwrap_or(true)
+}
+
+/// Cheap reject for windows that cannot anchor a demotion.
+fn passes_demote_anchor_precheck(hwnd: HWND) -> bool {
+  // SAFETY: `hwnd` is a top-level window from the z-order walk.
+  // `IsWindowVisible` and `IsIconic` have no further preconditions.
+  hwnd.0 != 0
+    && !native_window_is_topmost(WindowId(hwnd.0))
+    && unsafe { IsWindowVisible(hwnd) }.as_bool()
+    && !unsafe { IsIconic(hwnd) }.as_bool()
+}
+
+/// Screen rect when `hwnd` may anchor a demoted fullscreen window.
+///
+/// Rejects the fullscreen window, topmost, invisible, iconic,
+/// zero-area, shell/desktop, and cloaked windows.
+fn usable_demote_frame(hwnd: HWND, fullscreen: HWND) -> Option<Rect> {
+  if hwnd == fullscreen || !passes_demote_anchor_precheck(hwnd) {
+    return None;
+  }
+  let frame = window_screen_rect(hwnd)?;
+  if frame.width() <= 0 || frame.height() <= 0 {
+    return None;
+  }
+  if is_shell_or_desktop_hwnd(hwnd) || hwnd_is_cloaked(hwnd) {
+    return None;
+  }
+  Some(frame)
+}
+
+/// Insert-after target that keeps `fullscreen` above the wallpaper.
+///
+/// Walks top-to-bottom and stops at the first visible wallpaper
+/// window. The anchor is the lowest usable window above that wallpaper,
+/// or `HWND_NOTOPMOST` when none exists. `HWND_BOTTOM` is never
+/// returned: it places the window behind `Progman`.
+fn anchor_above_wallpaper(fullscreen: HWND) -> HWND {
+  let mut previous: Option<HWND> = None;
+  for hwnd in top_level_windows_top_to_bottom() {
+    if is_visible_wallpaper(hwnd) {
+      return previous.unwrap_or(HWND_NOTOPMOST);
+    }
+    if usable_demote_frame(hwnd, fullscreen).is_some() {
+      previous = Some(hwnd);
+    }
+  }
+  previous.unwrap_or(HWND_NOTOPMOST)
+}
+
+/// Non-topmost window the fullscreen window should be inserted after.
+///
+/// When the foreground is a usable window on this monitor, the anchor
+/// is the lowest of that window and the non-topmost docked edge bars
+/// on the monitor. The fullscreen window then sits directly under the
+/// focused window and those bars, and above unrelated background
+/// windows. Shell and desktop windows, cloaked windows, and minimized
+/// windows are never anchors, so the fullscreen window cannot be
+/// inserted behind `Progman` or `WorkerW`.
+///
+/// When the foreground is topmost, on another monitor, or missing, the
+/// anchor is the lowest usable non-shell window on the monitor. When
+/// the fullscreen window is off the monitor, or no usable window
+/// exists, the anchor is the lowest usable window above the wallpaper,
+/// or `HWND_NOTOPMOST`.
+fn fullscreen_demote_anchor(
+  fullscreen: HWND,
+  monitor_bounds: &Rect,
+  working_area: &Rect,
+  foreground_id: Option<WindowId>,
+) -> HWND {
+  let on_monitor = window_screen_rect(fullscreen)
+    .is_some_and(|frame| frame_overlaps_rect(&frame, monitor_bounds));
+  if !on_monitor {
+    return anchor_above_wallpaper(fullscreen);
+  }
+
+  let foreground = foreground_id.map(|window_id| HWND(window_id.0));
+  let mut saw_foreground = false;
+  let mut lowest_required: Option<(usize, HWND)> = None;
+  let mut lowest_usable: Option<(usize, HWND)> = None;
+
+  for (index, hwnd) in
+    top_level_windows_top_to_bottom().into_iter().enumerate()
+  {
+    if is_visible_wallpaper(hwnd) {
+      break;
+    }
+    let Some(frame) = usable_demote_frame(hwnd, fullscreen) else {
+      continue;
+    };
+    if !frame_overlaps_rect(&frame, monitor_bounds) {
+      continue;
+    }
+    let docked =
+      frame_is_reserved_edge_strip(&frame, monitor_bounds, working_area);
+    let in_normal_band = frame_overlaps_rect(&frame, working_area);
+    if !docked && !in_normal_band {
+      continue;
+    }
+
+    if lowest_usable.is_none_or(|(best, _)| index > best) {
+      lowest_usable = Some((index, hwnd));
+    }
+    let is_foreground = foreground == Some(hwnd);
+    if is_foreground {
+      saw_foreground = true;
+    }
+    if (is_foreground || docked)
+      && lowest_required.is_none_or(|(best, _)| index > best)
+    {
+      lowest_required = Some((index, hwnd));
+    }
+  }
+
+  if saw_foreground {
+    return lowest_required.map_or(HWND_NOTOPMOST, |(_, hwnd)| hwnd);
+  }
+  lowest_usable
+    .map_or_else(|| anchor_above_wallpaper(fullscreen), |(_, hwnd)| hwnd)
 }
 
 fn native_window_is_topmost(window_id: WindowId) -> bool {
@@ -6782,6 +7134,424 @@ mod reorder_z_order_tests {
           && line.contains("result=ok")
       }),
       "missing end line: {lines:?}"
+    );
+  }
+}
+
+#[cfg(test)]
+mod fullscreen_focus_z_order_tests {
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  use windows::{
+    core::PCWSTR,
+    Win32::{
+      Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+      Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK},
+      UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetShellWindow,
+        GetTopWindow, GetWindow, IsWindowVisible, RegisterClassW,
+        SetWindowPos, UnregisterClassW, GW_HWNDNEXT, HWND_BOTTOM,
+        HWND_NOTOPMOST, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_VISIBLE,
+      },
+    },
+  };
+
+  use super::NativeWindow;
+  use crate::{Rect, WindowId};
+
+  static NEXT_CLASS: AtomicU64 = AtomicU64::new(1);
+
+  unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+  ) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+  }
+
+  struct BandWindow {
+    hwnd: HWND,
+    class_name: Vec<u16>,
+    native: NativeWindow,
+  }
+
+  impl BandWindow {
+    fn new(name: &str, rect: &Rect, visible: bool) -> Self {
+      let id = NEXT_CLASS.fetch_add(1, Ordering::Relaxed);
+      let class =
+        format!("GlazeWmFsBand-{name}-{}-{id}", std::process::id());
+      let class_name =
+        class.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+      let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+      };
+      assert_ne!(unsafe { RegisterClassW(&raw const wc) }, 0, "{name}");
+      let title = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+      let hwnd = unsafe {
+        CreateWindowExW(
+          WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+          PCWSTR(class_name.as_ptr()),
+          PCWSTR(title.as_ptr()),
+          if visible {
+            WS_POPUP | WS_VISIBLE
+          } else {
+            WS_POPUP
+          },
+          rect.left,
+          rect.top,
+          rect.width(),
+          rect.height(),
+          None,
+          None,
+          None,
+          None,
+        )
+      };
+      assert_ne!(hwnd.0, 0, "{name}");
+      Self {
+        hwnd,
+        class_name,
+        native: NativeWindow::new(hwnd.0),
+      }
+    }
+  }
+
+  impl Drop for BandWindow {
+    fn drop(&mut self) {
+      unsafe {
+        let _ = DestroyWindow(self.hwnd);
+        let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), None);
+      }
+    }
+  }
+
+  fn gw_order(targets: &[HWND]) -> Vec<isize> {
+    let mut order = Vec::new();
+    let mut hwnd = unsafe { GetTopWindow(None) };
+    let mut guard = 0usize;
+    while hwnd.0 != 0 && guard < 10_000 {
+      if targets.iter().any(|target| target.0 == hwnd.0) {
+        order.push(hwnd.0);
+      }
+      hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+      guard = guard.saturating_add(1);
+    }
+    order
+  }
+
+  fn assert_above(order: &[isize], above: HWND, below: HWND, label: &str) {
+    let above_at = order.iter().position(|hwnd| *hwnd == above.0);
+    let below_at = order.iter().position(|hwnd| *hwnd == below.0);
+    assert!(
+      above_at.is_some_and(|above_at| {
+        below_at.is_some_and(|below_at| above_at < below_at)
+      }),
+      "{label}: {:#x} should be strictly above {:#x} in {order:?}",
+      above.0,
+      below.0
+    );
+  }
+
+  fn drain_replays(runtime: &tokio::runtime::Runtime) {
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    runtime.block_on(async {
+      tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    });
+  }
+
+  /// Exact test name libtest `--exact` requires for the current test
+  /// binary (`--lib` uses the module path; `--test test` uses the bare
+  /// test name).
+  fn child_exact_filter(exe: &std::path::Path) -> String {
+    const TEST_NAME: &str =
+      "demote_keeps_focus_and_docked_bar_above_fullscreen";
+    let list_output = std::process::Command::new(exe)
+      .arg("--list")
+      .arg(TEST_NAME)
+      .output()
+      .expect("list fullscreen z-order test name");
+    assert!(
+      list_output.status.success(),
+      "failed to list tests in {}: {}",
+      exe.display(),
+      list_output.status
+    );
+    let stdout = String::from_utf8_lossy(&list_output.stdout);
+    let suffix = format!("::{TEST_NAME}");
+    let matches: Vec<&str> = stdout
+      .lines()
+      .filter_map(|line| line.strip_suffix(": test"))
+      .filter(|name| *name == TEST_NAME || name.ends_with(&suffix))
+      .collect();
+    assert_eq!(
+      matches.len(),
+      1,
+      "expected exactly one match for {TEST_NAME}, got {matches:?}\n{stdout}"
+    );
+    matches[0].to_string()
+  }
+
+  fn cloak_hwnd(hwnd: HWND) {
+    let mut flag = 1i32;
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAK,
+        std::ptr::from_mut(&mut flag).cast(),
+        std::mem::size_of::<i32>() as u32,
+      )
+    }
+    .expect("cloak decoy");
+  }
+
+  fn assert_anchor_not_desktop(anchor: HWND, label: &str) {
+    assert_ne!(
+      anchor, HWND_BOTTOM,
+      "{label}: HWND_BOTTOM buries the window behind the wallpaper"
+    );
+    if anchor == HWND_NOTOPMOST || anchor == HWND_TOP {
+      return;
+    }
+    assert!(
+      !super::is_shell_or_desktop_hwnd(anchor),
+      "{label}: anchor {:#x} is a shell or desktop window",
+      anchor.0
+    );
+    let class = super::hwnd_class_name(anchor).unwrap_or_default();
+    assert!(
+      !matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+      ),
+      "{label}: anchor class {class}"
+    );
+  }
+
+  fn visible_wallpaper_hwnds() -> Vec<HWND> {
+    let mut found = Vec::new();
+    let shell = unsafe { GetShellWindow() };
+    if super::is_visible_wallpaper(shell) {
+      found.push(shell);
+    }
+    let mut hwnd = unsafe { GetTopWindow(None) };
+    let mut guard = 0usize;
+    while hwnd.0 != 0 && guard < 10_000 {
+      if super::is_visible_wallpaper(hwnd) {
+        found.push(hwnd);
+      }
+      hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+      guard = guard.saturating_add(1);
+    }
+    found.sort_by_key(|hwnd| hwnd.0);
+    found.dedup();
+    found
+  }
+
+  fn assert_fullscreen_above_wallpaper(fullscreen: HWND, label: &str) {
+    let wallpaper = visible_wallpaper_hwnds();
+    if wallpaper.is_empty() {
+      return;
+    }
+    let mut targets = wallpaper.clone();
+    targets.push(fullscreen);
+    let order = gw_order(&targets);
+    for shell in wallpaper {
+      if super::native_window_is_topmost(WindowId(shell.0)) {
+        continue;
+      }
+      if !order.iter().any(|hwnd| *hwnd == shell.0) {
+        continue;
+      }
+      assert_above(&order, fullscreen, shell, label);
+    }
+  }
+
+  fn demote_keeps_focus_and_docked_bar_above_fullscreen_body() {
+    let origin_x = 160;
+    let origin_y = 160;
+    let width = 280;
+    let height = 180;
+    let bar_height = 24;
+    let monitor = Rect::from_ltrb(
+      origin_x,
+      origin_y,
+      origin_x + width,
+      origin_y + height,
+    );
+    let working = Rect::from_ltrb(
+      origin_x,
+      origin_y + bar_height,
+      origin_x + width,
+      origin_y + height,
+    );
+    let bar_rect = Rect::from_xy(origin_x, origin_y, width, bar_height);
+    let focused_rect = Rect::from_ltrb(
+      origin_x,
+      origin_y + bar_height,
+      origin_x + 140,
+      origin_y + height,
+    );
+
+    let bar = BandWindow::new("bar", &bar_rect, true);
+    let focused = BandWindow::new("focused", &focused_rect, true);
+    let fullscreen = BandWindow::new("fullscreen", &monitor, true);
+    let cloaked = BandWindow::new("cloaked", &monitor, true);
+    cloak_hwnd(cloaked.hwnd);
+    assert!(
+      unsafe { IsWindowVisible(cloaked.hwnd) }.as_bool(),
+      "cloaked decoy stays IsWindowVisible so the old walk would see it"
+    );
+    assert_eq!(
+      NativeWindow::new(cloaked.hwnd.0).is_cloaked().ok(),
+      Some(true),
+      "decoy must be DWM-cloaked"
+    );
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    // Keep the decoy above the wallpaper so the z-order walk sees it.
+    // `HWND_BOTTOM` can place it behind `Progman`, which hides a
+    // missing cloak check.
+    unsafe {
+      let _ = SetWindowPos(cloaked.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+    }
+
+    // No reserved edge: the cloaked window is the only foreground
+    // candidate. It must not win.
+    let no_strip = monitor.clone();
+    let cloaked_foreground = super::fullscreen_demote_anchor(
+      fullscreen.hwnd,
+      &monitor,
+      &no_strip,
+      Some(WindowId(cloaked.hwnd.0)),
+    );
+    assert_ne!(
+      cloaked_foreground, cloaked.hwnd,
+      "cloaked foreground must not anchor demotion"
+    );
+    assert_anchor_not_desktop(cloaked_foreground, "cloaked foreground");
+
+    let shell = unsafe { GetShellWindow() };
+    if shell.0 != 0 {
+      assert!(
+        super::is_shell_or_desktop_hwnd(shell),
+        "GetShellWindow must be treated as shell/desktop"
+      );
+    }
+    let without_foreground = super::fullscreen_demote_anchor(
+      fullscreen.hwnd,
+      &monitor,
+      &no_strip,
+      None,
+    );
+    assert_ne!(without_foreground, cloaked.hwnd);
+    assert_ne!(without_foreground, shell);
+    assert_anchor_not_desktop(without_foreground, "no foreground");
+
+    let background = BandWindow::new("background", &focused_rect, true);
+    unsafe {
+      let _ = SetWindowPos(background.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(bar.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(focused.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+    }
+
+    let with_focus = super::fullscreen_demote_anchor(
+      fullscreen.hwnd,
+      &monitor,
+      &working,
+      Some(WindowId(focused.hwnd.0)),
+    );
+    assert_ne!(with_focus, cloaked.hwnd);
+    assert_ne!(with_focus, background.hwnd);
+    assert_ne!(with_focus, shell);
+    assert_anchor_not_desktop(with_focus, "focused window");
+    assert!(
+      !super::is_z_order_sentinel(with_focus),
+      "focused window and docked bar must produce a real anchor, got {with_focus:?}"
+    );
+    let anchor_is_docked = super::window_screen_rect(with_focus)
+      .is_some_and(|frame| {
+        super::frame_is_reserved_edge_strip(&frame, &monitor, &working)
+      });
+    assert!(
+      with_focus == focused.hwnd
+        || with_focus == bar.hwnd
+        || anchor_is_docked,
+      "anchor {:#x} ({}) must be the focused window, the docked bar, or another docked edge bar",
+      with_focus.0,
+      super::hwnd_class_name(with_focus).unwrap_or_default()
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .expect("runtime");
+    {
+      let _guard = runtime.enter();
+      fullscreen
+        .native
+        .promote_fullscreen_topmost()
+        .expect("promote");
+      assert!(
+        super::native_window_is_topmost(WindowId(fullscreen.hwnd.0)),
+        "promote sets WS_EX_TOPMOST without a replay"
+      );
+      fullscreen
+        .native
+        .demote_fullscreen_below(
+          &monitor,
+          &working,
+          Some(WindowId(focused.hwnd.0)),
+        )
+        .expect("demote");
+    }
+    drain_replays(&runtime);
+
+    assert!(
+      !super::native_window_is_topmost(WindowId(fullscreen.hwnd.0)),
+      "demote clears WS_EX_TOPMOST"
+    );
+    let order = gw_order(&[bar.hwnd, focused.hwnd, fullscreen.hwnd]);
+    assert_above(&order, focused.hwnd, fullscreen.hwnd, "focused");
+    assert_above(&order, bar.hwnd, fullscreen.hwnd, "docked bar");
+    assert_fullscreen_above_wallpaper(
+      fullscreen.hwnd,
+      "demoted fullscreen",
+    );
+  }
+
+  #[test]
+  fn demote_keeps_focus_and_docked_bar_above_fullscreen() {
+    // A visible window in this process leaves later z-order tests with
+    // one window stuck at the top. Run the check in a child process.
+    if std::env::var_os("GLAZEWM_FS_ZORDER_CHILD").is_some() {
+      demote_keeps_focus_and_docked_bar_above_fullscreen_body();
+      return;
+    }
+
+    let exe = std::env::current_exe().expect("test executable");
+    let filter = child_exact_filter(&exe);
+    let output = std::process::Command::new(&exe)
+      .env("GLAZEWM_FS_ZORDER_CHILD", "1")
+      .arg(&filter)
+      .arg("--exact")
+      .output()
+      .expect("spawn fullscreen z-order child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+      output.status.success(),
+      "fullscreen z-order child failed: {}\nfilter: {filter}\n{combined}",
+      output.status
+    );
+    assert!(
+      combined.contains("running 1 test") && combined.contains(" 1 passed"),
+      "fullscreen z-order child did not execute exactly one test.\nfilter: {filter}\n{combined}"
     );
   }
 }

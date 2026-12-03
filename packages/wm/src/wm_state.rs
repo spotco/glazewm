@@ -45,13 +45,42 @@ pub(crate) const DEFAULT_GLOBAL_TILING_DIRECTION: TilingDirection =
 struct LifecycleFocusRecovery {
   target: NativeWindow,
   expires_at: Instant,
+  /// `dwEventTime` of the close, or the tick when recovery was armed.
+  #[cfg(target_os = "windows")]
+  armed_tick: u32,
+  /// Normal-band window Windows activates when the closed window was
+  /// foreground. A foreground event for this `HWND` in the close burst
+  /// is not a user focus change.
+  #[cfg(target_os = "windows")]
+  os_successor: Option<WindowId>,
 }
 
-/// Windows moved to `Hiding` by one `platform_sync`, stamped with the
-/// foreground-event tick at the end of that sync.
+/// Last logical focus change, used to recognize an OS close fallback.
+#[cfg(target_os = "windows")]
+struct FocusHandoff {
+  from_id: Uuid,
+  to_id: Uuid,
+  to_native: WindowId,
+  event_time_ms: Option<u32>,
+  /// Window behind `from` in focus order before the handoff.
+  previous_mru: Option<Uuid>,
+}
+
+/// Result of treating a close as if the removed window were still focused.
+#[cfg(target_os = "windows")]
+pub(crate) struct CloseBurstRewrite {
+  /// Previous focus to place ahead of the OS successor in MRU order.
+  pub(crate) promote_mru: Option<Uuid>,
+}
+
+/// Hidden windows stamped with the foreground-event tick at the end of a
+/// `platform_sync` that hid something.
 ///
-/// A later `EVENT_SYSTEM_FOREGROUND` for one of these windows is the
-/// cloak echo of the switch. It is not a request to focus that workspace.
+/// The set includes windows that sync moved to `Hiding` and windows that
+/// were already `Hidden` or `Hiding`. A cloak can foreground either one.
+/// A later `EVENT_SYSTEM_FOREGROUND` for one of these windows, at or
+/// before that tick, is the cloak echo. It is not a request to focus
+/// that workspace.
 #[cfg(target_os = "windows")]
 struct HideEchoSuppression {
   native_ids: HashSet<WindowId>,
@@ -65,6 +94,14 @@ struct HideEchoSuppression {
 /// focus the hidden workspace.
 #[cfg(target_os = "windows")]
 pub(crate) const HIDE_ECHO_MAX_LEAD_MS: u32 = 5_000;
+
+/// `dwEventTime` gap after a destroy that still belongs to that close.
+///
+/// Windows can foreground the z-order successor in the same gesture as
+/// the destroy, or shortly after it. A foreground recorded strictly
+/// before the destroy tick is a user focus and must be kept.
+#[cfg(target_os = "windows")]
+pub(crate) const OS_CLOSE_BURST_MS: u32 = 100;
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct WmState {
@@ -93,6 +130,10 @@ pub struct WmState {
   /// recovery transaction. A matching event updates focus without
   /// implying a stacking activation.
   lifecycle_focus_recovery: Option<LifecycleFocusRecovery>,
+
+  /// Latest logical focus handoff. See [`FocusHandoff`].
+  #[cfg(target_os = "windows")]
+  focus_handoff: Option<FocusHandoff>,
 
   /// Windows the in-progress sync has moved to `Hiding`.
   ///
@@ -139,6 +180,20 @@ pub struct WmState {
   /// foreground and above the tiled group; the normal suspension would
   /// otherwise skip the repair.
   startup_z_order_pending: bool,
+
+  /// Latest native foreground accepted by a focus event or focus sync.
+  ///
+  /// Fullscreen shell marking and `shown_on_top` z-order follow this
+  /// window. It is cleared when focus is reset to the desktop.
+  #[cfg(target_os = "windows")]
+  native_foreground: Option<WindowId>,
+
+  /// Last successful `mark_fullscreen` value for a managed window.
+  ///
+  /// Avoids repeating the shell call when focus changes among other
+  /// windows. Entries are dropped when the window leaves the tree.
+  #[cfg(target_os = "windows")]
+  pub(crate) fullscreen_shell_marked: HashMap<WindowId, bool>,
 
   /// Ignored window that currently owns native foreground.
   ///
@@ -195,6 +250,8 @@ impl WmState {
       recent_workspace_name: None,
       lifecycle_focus_recovery: None,
       #[cfg(target_os = "windows")]
+      focus_handoff: None,
+      #[cfg(target_os = "windows")]
       hide_echo_pending: HashSet::new(),
       #[cfg(target_os = "windows")]
       hide_echo: None,
@@ -204,6 +261,10 @@ impl WmState {
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),
       startup_z_order_pending: false,
+      #[cfg(target_os = "windows")]
+      native_foreground: None,
+      #[cfg(target_os = "windows")]
+      fullscreen_shell_marked: HashMap::new(),
       ignored_native_foreground: None,
       #[cfg(test)]
       test_focused_window: None,
@@ -784,11 +845,32 @@ impl WmState {
     &mut self,
     focus_target: Option<&Container>,
   ) {
+    self.arm_focus_recovery(focus_target, None, None);
+  }
+
+  /// Arms focus recovery for a window close.
+  ///
+  /// `os_successor` is the normal-band window Windows activates on its
+  /// own. `armed_tick` is the close event's `dwEventTime` when the
+  /// platform supplied one.
+  pub(crate) fn arm_focus_recovery(
+    &mut self,
+    focus_target: Option<&Container>,
+    os_successor: Option<WindowId>,
+    armed_tick: Option<u32>,
+  ) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = (os_successor, armed_tick);
     self.lifecycle_focus_recovery = focus_target
       .and_then(|target| target.as_window_container().ok())
       .map(|window| LifecycleFocusRecovery {
         target: window.native().clone(),
         expires_at: Instant::now() + Duration::from_secs(1),
+        #[cfg(target_os = "windows")]
+        armed_tick: armed_tick
+          .unwrap_or_else(wm_platform::foreground_event_tick),
+        #[cfg(target_os = "windows")]
+        os_successor,
       });
   }
 
@@ -822,23 +904,194 @@ impl WmState {
     self.lifecycle_focus_recovery = None;
   }
 
+  pub(crate) fn has_pending_lifecycle_focus_recovery(&self) -> bool {
+    self.lifecycle_focus_recovery.is_some()
+  }
+
+  /// Records a logical focus change before focus order is updated.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn note_focus_handoff(
+    &mut self,
+    from: &WindowContainer,
+    to: &WindowContainer,
+    event_time_ms: Option<u32>,
+  ) {
+    let previous_mru = from.workspace().and_then(|workspace| {
+      workspace
+        .descendant_focus_order()
+        .nth(1)
+        .map(|container| container.id())
+    });
+    self.focus_handoff = Some(FocusHandoff {
+      from_id: from.id(),
+      to_id: to.id(),
+      to_native: to.native().id(),
+      event_time_ms,
+      previous_mru,
+    });
+  }
+
+  /// Drops a handoff that started at `window_id`.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn clear_focus_handoff_from(&mut self, window_id: Uuid) {
+    if self
+      .focus_handoff
+      .as_ref()
+      .is_some_and(|handoff| handoff.from_id == window_id)
+    {
+      self.focus_handoff = None;
+    }
+  }
+
+  /// Whether `native_window` is the OS z-order fallback for an open
+  /// recovery.
+  ///
+  /// Swallow only while recovery is aimed at a target other than the OS
+  /// successor, and only when this foreground follows the destroy tick
+  /// by at most [`OS_CLOSE_BURST_MS`]. An earlier tick, a different
+  /// window, or a recovery that already selected the successor is a
+  /// user focus. The caller drops the recovery in those cases.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn foreground_is_os_close_successor(
+    &self,
+    native_window: &NativeWindow,
+    event_time_ms: Option<u32>,
+  ) -> bool {
+    let Some(recovery) = &self.lifecycle_focus_recovery else {
+      return false;
+    };
+    if Instant::now() >= recovery.expires_at {
+      return false;
+    }
+    let Some(successor) = recovery.os_successor else {
+      return false;
+    };
+    if successor != native_window.id() {
+      return false;
+    }
+    if recovery.target.id() == successor {
+      return false;
+    }
+    let Some(focused) = self.focused_container() else {
+      return false;
+    };
+    let Ok(focused_window) = focused.as_window_container() else {
+      return false;
+    };
+    if focused_window.native().id() != recovery.target.id() {
+      return false;
+    }
+    let Some(event_tick) = event_time_ms else {
+      return false;
+    };
+    foreground_follows_destroy(recovery.armed_tick, event_tick)
+  }
+
+  /// Returns the MRU window to restore when this close is an OS fallback.
+  ///
+  /// `None` means the current focus was not produced by the close gesture.
+  /// The OS emits the successor foreground and the destroy on one
+  /// `dwEventTime`. That handoff is stored as `FocusOutcome::ManualFocus`
+  /// because the destroy has not been processed yet, and it is rewritten.
+  /// A handoff on a strictly earlier tick is a real manual focus of the
+  /// successor and is kept. `Some` means selection should run as if
+  /// `removed` were still focused, promoting the pre-handoff MRU window
+  /// when one was recorded.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn close_burst_rewrite(
+    &self,
+    removed: &WindowContainer,
+    destroy_event_time_ms: Option<u32>,
+  ) -> Option<CloseBurstRewrite> {
+    if self.focused_container().as_ref().map(CommonGetters::id)
+      == Some(removed.id())
+    {
+      return None;
+    }
+    let destroy_tick = destroy_event_time_ms?;
+    let handoff = self.focus_handoff.as_ref()?;
+    if handoff.from_id != removed.id() {
+      return None;
+    }
+    let focus_tick = handoff.event_time_ms?;
+    // Same tick only. `focus_tick < destroy_tick` is a manual focus that
+    // already landed on the successor. A later tick is not this gesture;
+    // a foreground that arrives after the destroy is handled by
+    // `foreground_is_os_close_successor`.
+    if focus_tick != destroy_tick {
+      return None;
+    }
+    let focused = self.focused_container()?;
+    if focused.id() != handoff.to_id {
+      return None;
+    }
+    if self.os_close_successor(removed) != Some(handoff.to_native) {
+      return None;
+    }
+    Some(CloseBurstRewrite {
+      promote_mru: handoff.previous_mru,
+    })
+  }
+
+  /// First eligible normal-band window below `removed`.
+  ///
+  /// This is the window Windows activates when `removed` was foreground
+  /// and had no owner relationship the shell honored.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn os_close_successor(
+    &self,
+    removed: &WindowContainer,
+  ) -> Option<WindowId> {
+    let workspace = removed.workspace()?;
+    let stack = self.normal_z_order_for_workspace(workspace.id())?;
+    let removed_id = removed.native().id();
+    let removed_index = stack
+      .iter()
+      .position(|window_id| *window_id == removed_id)?;
+    stack
+      .iter()
+      .skip(removed_index.saturating_add(1))
+      .find(|window_id| {
+        **window_id != removed_id
+          && workspace.descendant_focus_order().any(|container| {
+            container.as_window_container().is_ok_and(|candidate| {
+              candidate.native().id() == **window_id
+                && eligible_recovery_window(&candidate)
+            })
+          })
+      })
+      .copied()
+  }
+
   /// Remember a window this sync is moving from shown to `Hiding`.
   #[cfg(target_os = "windows")]
   pub(crate) fn note_hide_echo_window(&mut self, native_id: WindowId) {
     self.hide_echo_pending.insert(native_id);
   }
 
-  /// Stamp the windows noted since the previous call with `sync_tick_ms`.
+  /// Stamp this sync's hide with `sync_tick_ms`.
   ///
   /// An empty note leaves the previous stamp in place, so a sync that
   /// hides nothing does not drop an echo that has not been handled yet.
+  /// When this sync did hide windows, every window that is already
+  /// `Hidden` or `Hiding` is included. Cloaking can foreground one of
+  /// those as well as the window that just left the screen.
   #[cfg(target_os = "windows")]
   pub(crate) fn finish_hide_echo(&mut self, sync_tick_ms: u32) {
     if self.hide_echo_pending.is_empty() {
       return;
     }
+    let mut native_ids = std::mem::take(&mut self.hide_echo_pending);
+    for window in self.windows() {
+      if matches!(
+        window.display_state(),
+        wm_common::DisplayState::Hidden | wm_common::DisplayState::Hiding
+      ) {
+        native_ids.insert(window.native().id());
+      }
+    }
     self.hide_echo = Some(HideEchoSuppression {
-      native_ids: std::mem::take(&mut self.hide_echo_pending),
+      native_ids,
       sync_tick_ms,
     });
   }
@@ -847,8 +1100,8 @@ impl WmState {
   /// `native_id`.
   ///
   /// Returns false when no hide has been recorded, the window was not
-  /// part of that hide, or the event is newer than the sync tick by more
-  /// than [`HIDE_ECHO_MAX_LEAD_MS`].
+  /// hidden at that sync, or `event_time_ms` is after the sync tick.
+  /// Events before the tick count only within [`HIDE_ECHO_MAX_LEAD_MS`].
   #[cfg(target_os = "windows")]
   pub(crate) fn hide_echo_matches(
     &self,
@@ -909,17 +1162,41 @@ impl WmState {
     &self,
     removed_window: &WindowContainer,
   ) -> Option<Container> {
-    // If the removed window is not focused, no need to change focus.
-    if self.focused_container() != Some(removed_window.clone().into()) {
+    self.focus_target_after_removal_inner(removed_window, false, None)
+  }
+
+  /// Selects a focus target after `removed_window` leaves the workspace.
+  ///
+  /// `assume_focused` runs selection when an OS close fallback already
+  /// moved logical focus off `removed_window`. `promote_mru` is the
+  /// pre-handoff focus window and is placed first in MRU order.
+  pub(crate) fn focus_target_after_removal_inner(
+    &self,
+    removed_window: &WindowContainer,
+    assume_focused: bool,
+    promote_mru: Option<Uuid>,
+  ) -> Option<Container> {
+    if !assume_focused
+      && self.focused_container() != Some(removed_window.clone().into())
+    {
       return None;
     }
 
     // Get descendant focus order excluding the removed container.
     let workspace = removed_window.workspace()?;
-    let descendant_focus_order = workspace
+    let mut descendant_focus_order = workspace
       .descendant_focus_order()
       .filter(|descendant| descendant.id() != removed_window.id())
       .collect::<Vec<_>>();
+    if let Some(promoted_id) = promote_mru {
+      if let Some(index) = descendant_focus_order
+        .iter()
+        .position(|container| container.id() == promoted_id)
+      {
+        let promoted = descendant_focus_order.remove(index);
+        descendant_focus_order.insert(0, promoted);
+      }
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -1115,6 +1392,33 @@ impl WmState {
     self.test_focused_window = native_window;
   }
 
+  /// Native foreground used for fullscreen shell and topmost updates.
+  ///
+  /// Tests pin this with `set_focused_window_for_test` because synthetic
+  /// windows are not the OS foreground.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn observed_native_foreground_id(&self) -> Option<WindowId> {
+    #[cfg(test)]
+    if let Some(window) = &self.test_focused_window {
+      return Some(window.id());
+    }
+    self.native_foreground
+  }
+
+  /// Records the native window that just became foreground.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn note_native_foreground(&mut self, window_id: WindowId) {
+    self.native_foreground = Some(window_id);
+  }
+
+  /// Clears the recorded native foreground.
+  ///
+  /// Used when focus is reset to the desktop.
+  #[cfg(target_os = "windows")]
+  pub(crate) fn clear_native_foreground(&mut self) {
+    self.native_foreground = None;
+  }
+
   /// Best-effort: manage any currently visible top-level windows that are
   /// not already in the container tree (e.g. after uncloaking orphans).
   pub fn manage_new_visible_windows(
@@ -1194,6 +1498,28 @@ fn focus_target_after_removal_windows(
         .is_ok_and(|window| is_eligible(&window))
       {
         return Some(owner_target);
+      }
+    }
+  }
+
+  // Managed fullscreen is outside the normal band. A floating tool
+  // opened over it is in the band, so the walk below would land on a
+  // background tiled or floating peer. Keep the previous fullscreen
+  // focus when it is eligible and absent from that band.
+  if matches!(removed_window.state(), WindowState::Floating(_)) {
+    if let Some(previous_focus) = descendant_focus_order
+      .iter()
+      .filter_map(|descendant| descendant.as_window_container().ok())
+      .find(|candidate| is_eligible(candidate))
+    {
+      let outside_normal_band = match stack_order {
+        Some(order) => !order.contains(&previous_focus.native().id()),
+        None => true,
+      };
+      if outside_normal_band
+        && matches!(previous_focus.state(), WindowState::Fullscreen(_))
+      {
+        return Some(previous_focus.into());
       }
     }
   }
@@ -1281,6 +1607,15 @@ fn managed_owner_focus_target(
     .map(Into::into)
 }
 
+/// Whether `event_tick` is `destroy_tick` or at most [`OS_CLOSE_BURST_MS`]
+/// later.
+///
+/// A tick strictly before the destroy belongs to an earlier gesture.
+#[cfg(target_os = "windows")]
+fn foreground_follows_destroy(destroy_tick: u32, event_tick: u32) -> bool {
+  event_tick.wrapping_sub(destroy_tick) <= OS_CLOSE_BURST_MS
+}
+
 #[cfg(target_os = "windows")]
 fn eligible_recovery_window(window: &WindowContainer) -> bool {
   window.state() != WindowState::Minimized
@@ -1325,9 +1660,12 @@ impl Drop for WmState {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
+  use std::collections::HashMap;
+
   use tokio::sync::mpsc;
   use wm_common::{
-    GapsConfig, TilingDirection, WindowState, WorkspaceConfig,
+    FullscreenStateConfig, GapsConfig, TilingDirection, WindowState,
+    WorkspaceConfig,
   };
   use wm_platform::{
     EventLoop, NativeWindow, NativeWindowWindowsExt, Rect, RectDelta,
@@ -1343,6 +1681,7 @@ mod tests {
       Container, NativeMonitorProperties, NativeWindowProperties,
       NonTilingWindow, TilingWindow, WindowContainer, Workspace,
     },
+    normal_window_stack::StackOperation,
     traits::CommonGetters,
   };
 
@@ -1357,6 +1696,190 @@ mod tests {
       is_maximized: false,
       is_resizable: true,
       shadow_borders: RectDelta::zero(),
+    }
+  }
+
+  pub(crate) struct FullscreenDiffScene {
+    pub workspace: Workspace,
+    pub fullscreen: NonTilingWindow,
+    pub tiled: TilingWindow,
+    pub peer: NonTilingWindow,
+    pub diff: NonTilingWindow,
+    pub natives: Vec<crate::test_utils::TestNativeWindow>,
+  }
+
+  #[derive(Clone, Copy)]
+  pub(crate) struct FullscreenDiffOptions {
+    pub shown_on_top: bool,
+    pub parent_minimized: bool,
+  }
+
+  /// Fullscreen parent, unowned floating diff, tiled peer, and a lower
+  /// floating peer. The normal band is diff, tiled, floating peer.
+  /// The parent is focused, then the diff.
+  #[allow(clippy::too_many_lines)]
+  pub(crate) fn arrange_fullscreen_diff_scene(
+    state: &mut WmState,
+    options: FullscreenDiffOptions,
+  ) -> FullscreenDiffScene {
+    let shown_on_top = options.shown_on_top;
+    let display = state
+      .dispatcher
+      .sorted_displays()
+      .expect("test display")
+      .into_iter()
+      .next()
+      .expect("at least one display");
+    let monitor_properties = NativeMonitorProperties::try_from(&display)
+      .expect("monitor properties");
+    let monitor = add_monitor(display, monitor_properties, state)
+      .expect("attach test monitor");
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: format!("fullscreen-diff-{shown_on_top}"),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: true,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    attach_container(&workspace.clone().into(), &monitor.into(), None)
+      .expect("attach workspace");
+
+    let fullscreen_native = crate::test_utils::TestNativeWindow::new();
+    let tiled_native = crate::test_utils::TestNativeWindow::new();
+    let peer_native = crate::test_utils::TestNativeWindow::new();
+    let diff_native = crate::test_utils::TestNativeWindow::new();
+    let placement = Rect::from_xy(-32_000, -32_000, 160, 100);
+    let properties = |title: &str| NativeWindowProperties {
+      title: title.into(),
+      class_name: "test".into(),
+      process_name: "test".into(),
+      process_path: None,
+      frame: placement.clone(),
+      is_minimized: false,
+      is_maximized: false,
+      is_resizable: true,
+      shadow_borders: RectDelta::zero(),
+    };
+    let parent_state = if options.parent_minimized {
+      WindowState::Minimized
+    } else {
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top,
+      })
+    };
+    let fullscreen = NonTilingWindow::new(
+      None,
+      fullscreen_native.native().clone(),
+      properties("fullscreen parent"),
+      parent_state,
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      placement.clone(),
+      false,
+      Vec::new(),
+      None,
+    );
+    let tiled = TilingWindow::new(
+      None,
+      tiled_native.native().clone(),
+      properties("tiled peer"),
+      None,
+      RectDelta::zero(),
+      placement.clone(),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let peer = NonTilingWindow::new(
+      None,
+      peer_native.native().clone(),
+      properties("floating peer"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      placement.clone(),
+      false,
+      Vec::new(),
+      None,
+    );
+    let diff = NonTilingWindow::new(
+      None,
+      diff_native.native().clone(),
+      properties("unowned diff"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      placement,
+      false,
+      Vec::new(),
+      None,
+    );
+    let workspace_container: Container = workspace.clone().into();
+    attach_container(
+      &fullscreen.clone().into(),
+      &workspace_container,
+      None,
+    )
+    .expect("attach fullscreen");
+    attach_container(&tiled.clone().into(), &workspace_container, None)
+      .expect("attach tiled");
+    attach_container(&peer.clone().into(), &workspace_container, None)
+      .expect("attach floating peer");
+    attach_container(&diff.clone().into(), &workspace_container, None)
+      .expect("attach diff");
+    set_focused_descendant(&fullscreen.clone().into(), None);
+    set_focused_descendant(&diff.clone().into(), None);
+    state.apply_normal_stack_operation(
+      workspace.id(),
+      StackOperation::Reconcile {
+        tiled_window_ids: vec![tiled.native().id()],
+        detached_window_ids: vec![diff.native().id(), peer.native().id()],
+        owner_by_window: HashMap::new(),
+        native_order: vec![
+          diff.native().id(),
+          tiled.native().id(),
+          peer.native().id(),
+        ],
+      },
+    );
+    let stack = state
+      .normal_z_order_for_workspace(workspace.id())
+      .expect("normal band");
+    assert_eq!(
+      stack,
+      vec![diff.native().id(), tiled.native().id(), peer.native().id()],
+      "diff stays above the background peers"
+    );
+    assert!(
+      !stack.contains(&fullscreen.native().id()),
+      "fullscreen stays outside the normal band"
+    );
+    assert_eq!(
+      diff.native().debug_info().owner_handle,
+      None,
+      "the diff is an unowned top-level window"
+    );
+
+    FullscreenDiffScene {
+      workspace,
+      fullscreen,
+      tiled,
+      peer,
+      diff,
+      natives: vec![
+        fullscreen_native,
+        tiled_native,
+        peer_native,
+        diff_native,
+      ],
     }
   }
 
@@ -1585,6 +2108,466 @@ mod tests {
     assert_eq!(missing_removed.id(), owner.id());
   }
 
+  /// Fullscreen parent, unowned floating diff, and a background tiled
+  /// peer.
+  ///
+  /// The diff sits in the normal band above the peer. The fullscreen
+  /// window is outside that band, but it is the previous focus.
+  #[test]
+  fn closing_unowned_floating_over_fullscreen_prefers_fullscreen_parent() {
+    use wm_common::FullscreenStateConfig;
+
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "fullscreen-diff-close".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    let workspace_container: Container = workspace.clone().into();
+    let fullscreen = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(1),
+      test_properties("fullscreen parent"),
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    let tiled = TilingWindow::new(
+      None,
+      NativeWindow::from_handle(2),
+      test_properties("tiled peer"),
+      None,
+      RectDelta::zero(),
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let diff = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(3),
+      test_properties("unowned diff"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    attach_container(
+      &fullscreen.clone().into(),
+      &workspace_container,
+      None,
+    )
+    .expect("attach fullscreen");
+    attach_container(&tiled.clone().into(), &workspace_container, None)
+      .expect("attach tiled peer");
+    attach_container(&diff.clone().into(), &workspace_container, None)
+      .expect("attach diff");
+    set_focused_descendant(&fullscreen.clone().into(), None);
+    set_focused_descendant(&diff.clone().into(), None);
+
+    let removed: WindowContainer = diff.into();
+    let descendants = workspace
+      .descendant_focus_order()
+      .filter(|descendant| descendant.id() != removed.id())
+      .collect::<Vec<_>>();
+    // Normal band: unowned diff above the tiled peer. Fullscreen is
+    // absent.
+    let stack = [removed.native().id(), tiled.native().id()];
+    let target = focus_target_after_removal_windows(
+      &removed,
+      &workspace,
+      &descendants,
+      None,
+      Some(&stack),
+      |_| true,
+    )
+    .expect("focus target");
+
+    assert_eq!(target.id(), fullscreen.id());
+    assert_ne!(target.id(), tiled.id());
+  }
+
+  #[test]
+  fn closing_unowned_floating_over_fullscreen_prefers_parent_over_floating_peer(
+  ) {
+    use wm_common::FullscreenStateConfig;
+
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "fullscreen-floating-peer".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    let workspace_container: Container = workspace.clone().into();
+    let fullscreen = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(1),
+      test_properties("fullscreen parent"),
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    let peer = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(2),
+      test_properties("floating peer"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    let diff = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(3),
+      test_properties("unowned diff"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    attach_container(
+      &fullscreen.clone().into(),
+      &workspace_container,
+      None,
+    )
+    .expect("attach fullscreen");
+    attach_container(&peer.clone().into(), &workspace_container, None)
+      .expect("attach peer");
+    attach_container(&diff.clone().into(), &workspace_container, None)
+      .expect("attach diff");
+    set_focused_descendant(&fullscreen.clone().into(), None);
+    set_focused_descendant(&diff.clone().into(), None);
+
+    let removed: WindowContainer = diff.into();
+    let descendants = workspace
+      .descendant_focus_order()
+      .filter(|descendant| descendant.id() != removed.id())
+      .collect::<Vec<_>>();
+    let stack = [removed.native().id(), peer.native().id()];
+    let target = focus_target_after_removal_windows(
+      &removed,
+      &workspace,
+      &descendants,
+      None,
+      Some(&stack),
+      |_| true,
+    )
+    .expect("focus target");
+
+    assert_eq!(target.id(), fullscreen.id());
+    assert_ne!(target.id(), peer.id());
+  }
+
+  #[test]
+  fn normal_stack_fallback_wins_when_mru_is_in_the_stack() {
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "normal-stack-fallback".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    let workspace_container: Container = workspace.clone().into();
+    let tiled = TilingWindow::new(
+      None,
+      NativeWindow::from_handle(1),
+      test_properties("mru tiled"),
+      None,
+      RectDelta::zero(),
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let peer = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(2),
+      test_properties("stack peer"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    let diff = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(3),
+      test_properties("diff"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    attach_container(&tiled.clone().into(), &workspace_container, None)
+      .expect("attach tiled");
+    attach_container(&peer.clone().into(), &workspace_container, None)
+      .expect("attach peer");
+    attach_container(&diff.clone().into(), &workspace_container, None)
+      .expect("attach diff");
+    // Tiled is the MRU window and is in the normal band, but the band
+    // slot directly under the diff is the floating peer.
+    set_focused_descendant(&tiled.clone().into(), None);
+    set_focused_descendant(&diff.clone().into(), None);
+
+    let removed: WindowContainer = diff.into();
+    let descendants = workspace
+      .descendant_focus_order()
+      .filter(|descendant| descendant.id() != removed.id())
+      .collect::<Vec<_>>();
+    let stack = [
+      removed.native().id(),
+      peer.native().id(),
+      tiled.native().id(),
+    ];
+    let target = focus_target_after_removal_windows(
+      &removed,
+      &workspace,
+      &descendants,
+      None,
+      Some(&stack),
+      |_| true,
+    )
+    .expect("focus target");
+
+    assert_eq!(target.id(), peer.id());
+    assert_ne!(target.id(), tiled.id());
+  }
+
+  #[test]
+  fn owned_dialog_prefers_fullscreen_owner_over_stack_peer() {
+    use wm_common::FullscreenStateConfig;
+
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "owned-fullscreen".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    let workspace_container: Container = workspace.clone().into();
+    let owner = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(1),
+      test_properties("fullscreen owner"),
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    let peer = TilingWindow::new(
+      None,
+      NativeWindow::from_handle(2),
+      test_properties("tiled peer"),
+      None,
+      RectDelta::zero(),
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let dialog = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(3),
+      test_properties("owned dialog"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    attach_container(&owner.clone().into(), &workspace_container, None)
+      .expect("attach owner");
+    attach_container(&peer.clone().into(), &workspace_container, None)
+      .expect("attach peer");
+    attach_container(&dialog.clone().into(), &workspace_container, None)
+      .expect("attach dialog");
+    set_focused_descendant(&peer.clone().into(), None);
+    set_focused_descendant(&dialog.clone().into(), None);
+
+    let removed: WindowContainer = dialog.into();
+    let descendants = workspace
+      .descendant_focus_order()
+      .filter(|descendant| descendant.id() != removed.id())
+      .collect::<Vec<_>>();
+    let stack = [removed.native().id(), peer.native().id()];
+    let target = focus_target_after_removal_windows(
+      &removed,
+      &workspace,
+      &descendants,
+      Some(owner.native().id().0),
+      Some(&stack),
+      |_| true,
+    )
+    .expect("focus target");
+
+    assert_eq!(target.id(), owner.id());
+    assert_ne!(target.id(), peer.id());
+  }
+
+  #[test]
+  fn minimized_or_stale_fullscreen_is_skipped_for_stack_peer() {
+    use wm_common::FullscreenStateConfig;
+
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "skip-stale-fullscreen".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      },
+      GapsConfig::default(),
+      TilingDirection::Horizontal,
+    );
+    let workspace_container: Container = workspace.clone().into();
+    let fullscreen = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(1),
+      test_properties("fullscreen parent"),
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: false,
+        shown_on_top: false,
+      }),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    let tiled = TilingWindow::new(
+      None,
+      NativeWindow::from_handle(2),
+      test_properties("tiled peer"),
+      None,
+      RectDelta::zero(),
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      GapsConfig::default(),
+      Vec::new(),
+      None,
+    );
+    let diff = NonTilingWindow::new(
+      None,
+      NativeWindow::from_handle(3),
+      test_properties("unowned diff"),
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+      Some(WindowState::Tiling),
+      RectDelta::zero(),
+      None,
+      Rect::from_xy(0, 0, 100, 100),
+      false,
+      Vec::new(),
+      None,
+    );
+    attach_container(
+      &fullscreen.clone().into(),
+      &workspace_container,
+      None,
+    )
+    .expect("attach fullscreen");
+    attach_container(&tiled.clone().into(), &workspace_container, None)
+      .expect("attach tiled");
+    attach_container(&diff.clone().into(), &workspace_container, None)
+      .expect("attach diff");
+    set_focused_descendant(&fullscreen.clone().into(), None);
+    set_focused_descendant(&diff.clone().into(), None);
+
+    let removed: WindowContainer = diff.into();
+    let descendants = workspace
+      .descendant_focus_order()
+      .filter(|descendant| descendant.id() != removed.id())
+      .collect::<Vec<_>>();
+    let stack = [removed.native().id(), tiled.native().id()];
+    let fullscreen_id = fullscreen.id();
+    let minimized = focus_target_after_removal_windows(
+      &removed,
+      &workspace,
+      &descendants,
+      None,
+      Some(&stack),
+      |candidate| candidate.id() != fullscreen_id,
+    )
+    .expect("minimized fullscreen is skipped");
+    assert_eq!(minimized.id(), tiled.id());
+
+    let stale = focus_target_after_removal_windows(
+      &removed,
+      &workspace,
+      &descendants,
+      None,
+      Some(&stack),
+      |candidate| {
+        candidate.id() != fullscreen_id
+          && candidate.state() != WindowState::Minimized
+      },
+    )
+    .expect("stale fullscreen is skipped");
+    assert_eq!(stale.id(), tiled.id());
+  }
+
   #[test]
   fn closing_floating_diff_returns_to_previous_tiled_focus() {
     let (_event_loop, dispatcher) = EventLoop::new().expect("event loop");
@@ -1710,3 +2693,8 @@ mod tests {
     assert_eq!(state.ignored_native_foreground, None);
   }
 }
+
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use tests::{
+  arrange_fullscreen_diff_scene, FullscreenDiffOptions,
+};

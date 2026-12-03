@@ -27,9 +27,13 @@ pub enum WindowEvent {
   },
 
   /// Window was hidden.
+  ///
+  /// `event_time_ms` is `dwEventTime` from the hide or cloak hook on
+  /// Windows. Synthetic and macOS events use `None`.
   Hidden {
     window: NativeWindow,
     notification: WindowEventNotification,
+    event_time_ms: Option<u32>,
   },
 
   /// Size or position of window has changed.
@@ -77,9 +81,13 @@ pub enum WindowEvent {
   },
 
   /// Window was destroyed.
+  ///
+  /// `event_time_ms` is `dwEventTime` from `EVENT_OBJECT_DESTROY` on
+  /// Windows. Synthetic and macOS events use `None`.
   Destroyed {
     window_id: WindowId,
     notification: WindowEventNotification,
+    event_time_ms: Option<u32>,
   },
 }
 

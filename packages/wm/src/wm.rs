@@ -119,9 +119,11 @@ impl WindowManager {
         WindowEvent::Shown { window, .. } => {
           handle_window_shown(window, state, config)
         }
-        WindowEvent::Hidden { window, .. } => {
-          handle_window_hidden(&window, state, config)
-        }
+        WindowEvent::Hidden {
+          window,
+          event_time_ms,
+          ..
+        } => handle_window_hidden(&window, event_time_ms, state, config),
         WindowEvent::MovedOrResized {
           window,
           is_interactive_start,
@@ -143,9 +145,11 @@ impl WindowManager {
         WindowEvent::TitleChanged { window, .. } => {
           handle_window_title_changed(&window, state, config)
         }
-        WindowEvent::Destroyed { window_id, .. } => {
-          handle_window_destroyed(window_id, state)
-        }
+        WindowEvent::Destroyed {
+          window_id,
+          event_time_ms,
+          ..
+        } => handle_window_destroyed(window_id, event_time_ms, state),
       },
     }?;
 
