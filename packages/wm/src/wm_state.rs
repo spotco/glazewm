@@ -26,6 +26,10 @@ use crate::{
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
     window::{manage_window, unmanage_window},
   },
+  deferred_drag_windows::{
+    is_live_visible, is_native_in_movesize_loop, DeferredDragWindow,
+    DeferredDragWindows,
+  },
   diagnostic_history::{
     DiagnosticBody, DiagnosticHistory, DiagnosticRecord,
   },
@@ -211,6 +215,12 @@ pub struct WmState {
   #[cfg(test)]
   test_focused_window: Option<NativeWindow>,
 
+  /// Test override for primary mouse button pressed state so drag-window
+  /// lifecycle tests do not inject real global mouse clicks on the host
+  /// desktop.
+  #[cfg(test)]
+  test_primary_mouse_button_down: Option<bool>,
+
   /// WM-wide insertion / stack axis for directional moves (spotcobuild).
   pub global_tiling_direction: TilingDirection,
 
@@ -219,6 +229,10 @@ pub struct WmState {
 
   /// Bounded focus and z-order samples for a later state dump.
   diagnostic_history: DiagnosticHistory,
+
+  /// Newly shown unmanaged windows whose management is deferred until an
+  /// active drag gesture ends.
+  deferred_drag_windows: DeferredDragWindows,
 
   /// Whether the WM is paused.
   pub is_paused: bool,
@@ -268,9 +282,12 @@ impl WmState {
       ignored_native_foreground: None,
       #[cfg(test)]
       test_focused_window: None,
+      #[cfg(test)]
+      test_primary_mouse_button_down: None,
       global_tiling_direction: DEFAULT_GLOBAL_TILING_DIRECTION,
       layout_history: LayoutHistory::default(),
       diagnostic_history: DiagnosticHistory::default(),
+      deferred_drag_windows: DeferredDragWindows::default(),
       is_paused: false,
       is_focus_synced: false,
       has_initialized: false,
@@ -1392,6 +1409,86 @@ impl WmState {
     self.test_focused_window = native_window;
   }
 
+  /// Overrides the primary mouse button state for tests.
+  #[cfg(test)]
+  pub(crate) fn set_primary_mouse_button_down_for_test(
+    &mut self,
+    is_down: Option<bool>,
+  ) {
+    self.test_primary_mouse_button_down = is_down;
+  }
+
+  /// Returns whether the primary mouse button used for dragging is
+  /// currently pressed.
+  #[must_use]
+  pub(crate) fn is_primary_mouse_button_down(&self) -> bool {
+    #[cfg(test)]
+    if let Some(is_down) = self.test_primary_mouse_button_down {
+      return is_down;
+    }
+
+    self.dispatcher.is_primary_mouse_button_down()
+  }
+
+  /// Returns whether any newly shown windows are currently deferred
+  /// waiting for a drag gesture to end.
+  #[must_use]
+  pub(crate) fn has_deferred_drag_windows(&self) -> bool {
+    !self.deferred_drag_windows.is_empty()
+  }
+
+  /// Defers managing a newly shown window while a drag gesture is active.
+  pub(crate) fn defer_drag_window(
+    &mut self,
+    native_window: NativeWindow,
+    in_movesize: bool,
+  ) {
+    self.deferred_drag_windows.defer(native_window, in_movesize);
+  }
+
+  /// Removes a deferred drag window by handle ID.
+  pub(crate) fn remove_deferred_drag_window(
+    &mut self,
+    window_id: WindowId,
+  ) -> Option<DeferredDragWindow> {
+    self.deferred_drag_windows.remove(window_id)
+  }
+
+  /// Records that a deferred drag window entered an OS move/size loop.
+  pub(crate) fn mark_deferred_drag_movesize_start(
+    &mut self,
+    window_id: WindowId,
+  ) -> bool {
+    self.deferred_drag_windows.mark_movesize_start(window_id)
+  }
+
+  /// Handles `EVENT_SYSTEM_MOVESIZEEND` for a deferred drag window.
+  ///
+  /// Returns `Some(entry)` when the primary mouse button is already up and
+  /// the window should be managed immediately.
+  pub(crate) fn take_deferred_drag_on_movesize_end(
+    &mut self,
+    window_id: WindowId,
+  ) -> Option<DeferredDragWindow> {
+    let primary_down = self.is_primary_mouse_button_down();
+    self
+      .deferred_drag_windows
+      .take_on_movesize_end(window_id, primary_down)
+  }
+
+  /// Removes and returns all deferred drag windows ready to be managed.
+  pub(crate) fn take_ready_deferred_drag_windows(
+    &mut self,
+  ) -> Vec<DeferredDragWindow> {
+    let primary_down = self.is_primary_mouse_button_down();
+    self.deferred_drag_windows.take_ready(
+      primary_down,
+      Instant::now(),
+      is_live_visible,
+      is_native_in_movesize_loop,
+    )
+  }
+
   /// Native foreground used for fullscreen shell and topmost updates.
   ///
   /// Tests pin this with `set_focused_window_for_test` because synthetic
@@ -1428,7 +1525,9 @@ impl WmState {
     for native_window in
       self.dispatcher.visible_windows()?.into_iter().rev()
     {
-      if self.window_from_native(&native_window).is_some() {
+      if self.window_from_native(&native_window).is_some()
+        || self.deferred_drag_windows.contains(native_window.id())
+      {
         continue;
       }
       let nearest_workspace = self
@@ -1454,6 +1553,8 @@ impl WmState {
   ///
   /// See: <https://github.com/glzr-io/glazewm/issues/1219>
   pub fn cleanup_invalid_windows(&mut self) -> anyhow::Result<()> {
+    self.deferred_drag_windows.prune_invalid();
+
     let invalid_windows = self.windows().into_iter().filter(|window| {
       #[cfg(target_os = "windows")]
       {

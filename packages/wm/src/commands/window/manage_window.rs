@@ -247,7 +247,7 @@ fn restore_container_focus_order(
 ///
 /// Returns `Ok(Some(properties))` if the window is manageable and its
 /// properties were retrieved successfully.
-fn check_is_manageable(
+pub(crate) fn check_is_manageable(
   native_window: &NativeWindow,
 ) -> anyhow::Result<Option<NativeWindowProperties>> {
   if !native_window.is_visible()? {

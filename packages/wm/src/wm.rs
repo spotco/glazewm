@@ -160,6 +160,25 @@ impl WindowManager {
     Ok(())
   }
 
+  /// Flushes newly shown windows whose management was deferred during a
+  /// drag gesture once the drag ends, and applies any resulting sync.
+  pub fn flush_deferred_drag_windows(
+    &mut self,
+    config: &mut UserConfig,
+  ) -> anyhow::Result<()> {
+    if self.state.is_paused {
+      return Ok(());
+    }
+
+    crate::events::flush_deferred_drag_windows(&mut self.state, config)?;
+
+    if self.state.pending_sync.has_changes() {
+      platform_sync(&mut self.state, config)?;
+    }
+
+    Ok(())
+  }
+
   pub fn process_commands(
     &mut self,
     commands: &Vec<InvokeCommand>,

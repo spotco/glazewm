@@ -308,6 +308,17 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn has_owner_window(&self) -> bool;
 
+  /// Whether this window is currently inside a Win32 modal move/size loop
+  /// (`GUI_INMOVESIZE`).
+  ///
+  /// Uses `GetGUIThreadInfo`, which reads kernel thread state directly
+  /// without sending cross-thread messages.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_in_move_size_loop(&self) -> bool;
+
   /// Whether the window has the given window style flag(s) set.
   ///
   /// # Platform-specific
@@ -501,6 +512,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn has_owner_window(&self) -> bool {
     self.inner.has_owner_window()
+  }
+
+  fn is_in_move_size_loop(&self) -> bool {
+    self.inner.is_in_move_size_loop()
   }
 
   fn has_window_style(&self, style: WINDOW_STYLE) -> bool {

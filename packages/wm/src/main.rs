@@ -46,6 +46,7 @@ use crate::{
 };
 
 mod commands;
+mod deferred_drag_windows;
 mod diagnostic_history;
 mod events;
 mod ipc_conflict;
@@ -283,11 +284,7 @@ async fn start_wm(
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
   let mut mouse_listener = MouseListener::new(
-    if config.value.general.focus_follows_cursor {
-      &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-    } else {
-      &[MouseEventKind::LeftButtonUp]
-    },
+    mouse_listener_events(config.value.general.focus_follows_cursor),
     dispatcher,
   )?;
   let mut keybinding_listener = KeybindingListener::new(
@@ -365,13 +362,9 @@ async fn start_wm(
           .flat_map(|kb| kb.bindings)
           .collect::<Vec<_>>(),
       );
-      let _ = mouse_listener.set_enabled_events(
-        if config.value.general.focus_follows_cursor {
-          &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-        } else {
-          &[MouseEventKind::LeftButtonUp]
-        },
-      );
+      let _ = mouse_listener.set_enabled_events(mouse_listener_events(
+        config.value.general.focus_follows_cursor,
+      ));
     }
     if let Err(err) = ipc_server.process_event(wm_event) {
       tracing::error!("{:?}", err);
@@ -396,6 +389,15 @@ async fn start_wm(
 
   // Create an interval for periodically cleaning up invalid windows.
   let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
+
+  // Fallback poll for deferred drag-created windows in case a platform
+  // button-up or `MOVESIZEEND` notification is missed (e.g. UIPI or
+  // touch). Only polled by `tokio::select!` while deferred windows are
+  // present.
+  let mut deferred_drag_interval =
+    tokio::time::interval(Duration::from_millis(50));
+  deferred_drag_interval
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
   startup_log("startup: entering event loop");
 
@@ -480,6 +482,9 @@ async fn start_wm(
           wm.state.cleanup_invalid_windows()
         }
       },
+      _ = deferred_drag_interval.tick(), if !wm.state.is_paused && wm.state.has_deferred_drag_windows() => {
+        wm.flush_deferred_drag_windows(&mut config)
+      },
       () = &mut startup_layout_retry_delay, if startup_layout_retries_left > 0 => {
         crate::commands::general::layout_debug_log(format!(
           "startup layout timed retry firing ({startup_layout_retries_left} left)",
@@ -548,13 +553,9 @@ async fn start_wm(
               .collect::<Vec<_>>(),
           );
 
-          mouse_listener.set_enabled_events(
-            if config.value.general.focus_follows_cursor {
-              &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-            } else {
-              &[MouseEventKind::LeftButtonUp]
-            },
-          )?;
+          mouse_listener.set_enabled_events(mouse_listener_events(
+            config.value.general.focus_follows_cursor,
+          ))?;
         }
 
         // Event-driven layout retry: when a late window is managed during the
@@ -659,6 +660,36 @@ async fn start_wm(
   wm.cleanup(&mut config, &mut ipc_server);
 
   Ok(())
+}
+
+/// Returns the `MouseEventKind` set that `MouseListener` should subscribe
+/// to for the active configuration.
+///
+/// Subscribes to both left and right button-up transitions on Windows so
+/// left-handed (`SM_SWAPBUTTON`) drag releases flush deferred windows too.
+fn mouse_listener_events(
+  focus_follows_cursor: bool,
+) -> &'static [MouseEventKind] {
+  #[cfg(target_os = "windows")]
+  {
+    if focus_follows_cursor {
+      &[
+        MouseEventKind::Move,
+        MouseEventKind::LeftButtonUp,
+        MouseEventKind::RightButtonUp,
+      ]
+    } else {
+      &[MouseEventKind::LeftButtonUp, MouseEventKind::RightButtonUp]
+    }
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    if focus_follows_cursor {
+      &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
+    } else {
+      &[MouseEventKind::LeftButtonUp]
+    }
+  }
 }
 
 /// Writes one native-operation timing line to `layout.log`.

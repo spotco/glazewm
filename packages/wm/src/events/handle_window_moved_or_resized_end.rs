@@ -38,6 +38,16 @@ pub fn handle_window_moved_or_resized_end(
     return Ok(());
   };
 
+  // A dragged single-tab browser window merging back into another window
+  // can emit `MOVESIZEEND` right as it hides before destruction. Skip
+  // re-tiling if it is already hidden or invalid.
+  if !window.native().is_valid()
+    || !window.native().is_visible().unwrap_or(false)
+  {
+    window.set_active_drag(None);
+    return Ok(());
+  }
+
   match &window {
     WindowContainer::NonTilingWindow(window) => {
       let is_maximized = try_warn!(window.native().is_maximized());

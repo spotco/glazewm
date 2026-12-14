@@ -8,12 +8,13 @@ use windows::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::WindowsAndMessaging::{
       CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
-      UnregisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+      ShowWindow, UnregisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+      WINDOW_EX_STYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
       WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     },
   },
 };
-use wm_platform::{NativeWindow, NativeWindowWindowsExt};
+use wm_platform::{NativeWindow, NativeWindowWindowsExt, Rect};
 
 static NEXT_TEST_WINDOW: AtomicU64 = AtomicU64::new(1);
 
@@ -39,7 +40,19 @@ pub(crate) struct TestNativeWindow {
 
 impl TestNativeWindow {
   pub(crate) fn new() -> Self {
-    Self::create(HWND::default())
+    Self::create(
+      HWND::default(),
+      WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+      &Rect::from_xy(-32_000, -32_000, 160, 100),
+      true,
+    )
+  }
+
+  /// Creates a real top-level overlapped window that passes
+  /// `check_is_manageable` (no `WS_EX_TOOLWINDOW` or `WS_EX_NOACTIVATE`)
+  /// and responds to `SetWindowPos` without stealing foreground focus.
+  pub(crate) fn new_manageable(rect: &Rect) -> Self {
+    Self::create(HWND::default(), WINDOW_EX_STYLE(0), rect, false)
   }
 
   /// Creates a top-level window owned by `owner`.
@@ -48,10 +61,20 @@ impl TestNativeWindow {
   /// need a separate-process window use [`TestNativeWindow::new`], which
   /// passes no owner.
   pub(crate) fn with_owner(owner: &NativeWindow) -> Self {
-    Self::create(HWND(owner.id().0))
+    Self::create(
+      HWND(owner.id().0),
+      WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+      &Rect::from_xy(-32_000, -32_000, 160, 100),
+      true,
+    )
   }
 
-  fn create(owner: HWND) -> Self {
+  fn create(
+    owner: HWND,
+    ex_style: WINDOW_EX_STYLE,
+    rect: &Rect,
+    visible_on_create: bool,
+  ) -> Self {
     let id = NEXT_TEST_WINDOW.fetch_add(1, Ordering::Relaxed);
     let class = format!("GlazeWmNativeTest{}-{id}", std::process::id());
     let class_name =
@@ -68,16 +91,21 @@ impl TestNativeWindow {
       .encode_utf16()
       .chain(Some(0))
       .collect::<Vec<_>>();
+    let style = if visible_on_create {
+      WS_OVERLAPPEDWINDOW | WS_VISIBLE
+    } else {
+      WS_OVERLAPPEDWINDOW
+    };
     let hwnd = unsafe {
       CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        ex_style,
         PCWSTR(class_name.as_ptr()),
         PCWSTR(title.as_ptr()),
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        -32_000,
-        -32_000,
-        160,
-        100,
+        style,
+        rect.x(),
+        rect.y(),
+        rect.width(),
+        rect.height(),
         owner,
         None,
         None,
@@ -86,10 +114,26 @@ impl TestNativeWindow {
     };
     assert_ne!(hwnd.0, 0, "create native test window");
 
+    if !visible_on_create {
+      // SAFETY: `hwnd` is a valid window created on this thread above.
+      unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+      }
+    }
+
     Self {
       hwnd,
       class_name,
       native: NativeWindow::from_handle(hwnd.0),
+    }
+  }
+
+  /// Hides the native test window (`SW_HIDE`) so `is_visible()` becomes
+  /// `false`, matching an app hiding a transient window before destroy.
+  pub(crate) fn hide(&self) {
+    // SAFETY: `self.hwnd` is owned by this struct until `Drop`.
+    unsafe {
+      let _ = ShowWindow(self.hwnd, SW_HIDE);
     }
   }
 

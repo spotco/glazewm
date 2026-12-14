@@ -34,6 +34,15 @@ pub fn handle_window_hidden(
     {
       unmanage_window_at(window, event_time_ms, state)?;
     }
+  } else if !native_window.is_visible().unwrap_or(false)
+    && state
+      .remove_deferred_drag_window(native_window.id())
+      .is_some()
+  {
+    tracing::debug!(
+      "Dropped deferred drag window on hide: {:?}",
+      native_window.id()
+    );
   }
 
   Ok(())

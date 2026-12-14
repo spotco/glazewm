@@ -14,7 +14,9 @@ use crate::{
     container::{flatten_split_container, move_container_within_tree},
     window::update_window_state,
   },
-  events::handle_window_moved_or_resized_end,
+  events::{
+    handle_window_moved_or_resized_end, manage_deferred_drag_window,
+  },
   models::{Monitor, NonTilingWindow, WindowContainer},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -31,9 +33,25 @@ pub fn handle_window_moved_or_resized(
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   is_interactive_end: bool,
   state: &mut WmState,
-  config: &UserConfig,
+  config: &mut UserConfig,
 ) -> anyhow::Result<()> {
   let found_window = state.window_from_native(native_window);
+
+  if found_window.is_none() {
+    if !state.is_paused {
+      if is_interactive_start {
+        state.mark_deferred_drag_movesize_start(native_window.id());
+      } else if is_interactive_end {
+        if let Some(entry) =
+          state.take_deferred_drag_on_movesize_end(native_window.id())
+        {
+          manage_deferred_drag_window(entry, state, config)?;
+        }
+      }
+    }
+
+    return Ok(());
+  }
 
   if let Some(window) = found_window {
     let old_frame_position = window.native_properties().frame;

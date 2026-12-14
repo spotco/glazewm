@@ -35,6 +35,14 @@ pub fn handle_window_destroyed(
     {
       deactivate_workspace(workspace, state)?;
     }
+  } else if state
+    .remove_deferred_drag_window(native_window_id)
+    .is_some()
+  {
+    tracing::debug!(
+      "Dropped deferred drag window on destroy: {:?}",
+      native_window_id
+    );
   }
 
   Ok(())

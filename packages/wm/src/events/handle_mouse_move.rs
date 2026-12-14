@@ -4,7 +4,8 @@ use wm_common::try_warn;
 use wm_platform::{MouseButton, MouseEvent};
 
 use crate::{
-  commands::container::set_focused_descendant, traits::CommonGetters,
+  commands::container::set_focused_descendant,
+  events::flush_deferred_drag_windows, traits::CommonGetters,
   user_config::UserConfig, wm_state::WmState,
 };
 #[cfg(target_os = "macos")]
@@ -15,7 +16,7 @@ use crate::{
 pub fn handle_mouse_move(
   event: &MouseEvent,
   state: &mut WmState,
-  config: &UserConfig,
+  config: &mut UserConfig,
 ) -> anyhow::Result<()> {
   // Ignore mouse move events if the WM is paused. The mouse listener
   // should anyways be disabled when the WM is paused, but this is just in
@@ -24,15 +25,16 @@ pub fn handle_mouse_move(
     return Ok(());
   }
 
-  // On macOS, detect when a window drag operation has ended by listening
-  // to the release of left click.
-  //
-  // This cannot be used for Windows, since it leads to race conditions
-  // where the mouse event comes in before the `MovedOrResized` event with
-  // `is_interactive_end`. For example, if the user drags to maximize a
-  // window, the WS_MAXIMIZED state is sometimes set after the mouse event.
-  #[cfg(target_os = "macos")]
   if let MouseEvent::ButtonUp { button, .. } = event {
+    // On macOS, detect when a window drag operation has ended by listening
+    // to the release of left click.
+    //
+    // This cannot be used for Windows active-drag end, since it leads to
+    // race conditions where the mouse event comes in before the
+    // `MovedOrResized` event with `is_interactive_end`. For example, if
+    // the user drags to maximize a window, the WS_MAXIMIZED state is
+    // sometimes set after the mouse event.
+    #[cfg(target_os = "macos")]
     if *button == MouseButton::Left {
       let active_drag_windows = state
         .windows()
@@ -50,6 +52,13 @@ pub fn handle_mouse_move(
 
         handle_window_moved_or_resized_end(&window, state, config)?;
       }
+    }
+
+    // Flush newly shown windows whose management was deferred while the
+    // primary mouse button was held down. Entries still inside an OS
+    // move/size loop wait briefly for `EVENT_SYSTEM_MOVESIZEEND`.
+    if *button == state.dispatcher.primary_mouse_button() {
+      flush_deferred_drag_windows(state, config)?;
     }
 
     return Ok(());

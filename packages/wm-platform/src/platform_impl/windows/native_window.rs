@@ -34,17 +34,18 @@ use windows::{
       },
       WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
-        GetForegroundWindow, GetLayeredWindowAttributes, GetParent,
-        GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-        SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
+        GetForegroundWindow, GetGUIThreadInfo, GetLayeredWindowAttributes,
+        GetParent, GetShellWindow, GetTopWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, SendMessageTimeoutW,
+        SendNotifyMessageW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
         SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
-        GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_BOTTOM,
-        HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
-        SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+        GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE,
+        GW_HWNDNEXT, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP,
+        HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+        LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_NORMAL,
         SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
         SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
@@ -1140,6 +1141,27 @@ impl NativeWindow {
   /// Implements [`NativeWindowWindowsExt::has_owner_window`].
   pub(crate) fn has_owner_window(&self) -> bool {
     unsafe { GetWindow(self.hwnd(), GW_OWNER) }.0 != 0
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_in_move_size_loop`].
+  pub(crate) fn is_in_move_size_loop(&self) -> bool {
+    // SAFETY: `GetWindowThreadProcessId` accepts any `HWND` and returns 0
+    // if invalid.
+    let thread_id = unsafe { GetWindowThreadProcessId(self.hwnd(), None) };
+    if thread_id == 0 {
+      return false;
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    let mut info = GUITHREADINFO {
+      cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+      ..Default::default()
+    };
+
+    // SAFETY: `info.cbSize` is initialized to the exact struct size.
+    let ok = unsafe { GetGUIThreadInfo(thread_id, &raw mut info) }.is_ok();
+    ok && (info.flags & GUI_INMOVESIZE).0 != 0
+      && info.hwndMoveSize == self.hwnd()
   }
 
   /// Implements [`NativeWindowWindowsExt::has_window_style`].

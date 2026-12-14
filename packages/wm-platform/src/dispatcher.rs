@@ -36,10 +36,11 @@ use windows::{
         SHELLEXECUTEINFOW,
       },
       WindowsAndMessaging::{
-        GetCursorPos, MessageBoxW, SetCursorPos, SystemParametersInfoW,
-        ANIMATIONINFO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK,
-        MB_SYSTEMMODAL, MB_YESNO, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-        SPI_GETANIMATION, SPI_SETANIMATION, SW_HIDE, SW_NORMAL,
+        GetCursorPos, GetSystemMetrics, MessageBoxW, SetCursorPos,
+        SystemParametersInfoW, ANIMATIONINFO, IDYES, MB_ICONERROR,
+        MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MB_YESNO, SM_SWAPBUTTON,
+        SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETANIMATION,
+        SPI_SETANIMATION, SW_HIDE, SW_NORMAL,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
       },
     },
@@ -643,6 +644,36 @@ impl Dispatcher {
       let state = unsafe { GetAsyncKeyState(vk_code.into()) };
       (state.cast_unsigned() & 0x8000u16) != 0
     }
+  }
+
+  /// Returns the physical mouse button currently mapped to primary
+  /// selection/drag actions.
+  ///
+  /// # Platform-specific
+  ///
+  /// - **Windows**: Returns `MouseButton::Right` when `SM_SWAPBUTTON` is
+  ///   enabled (left-handed mouse), and `MouseButton::Left` otherwise.
+  /// - **macOS**: Always returns `MouseButton::Left`.
+  #[must_use]
+  pub fn primary_mouse_button(&self) -> MouseButton {
+    #[cfg(target_os = "windows")]
+    {
+      // SAFETY: `GetSystemMetrics` is a pure Win32 query with no pointer
+      // arguments.
+      if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        return MouseButton::Right;
+      }
+    }
+
+    MouseButton::Left
+  }
+
+  /// Gets whether the primary mouse button used for dragging is currently
+  /// pressed.
+  #[must_use]
+  pub fn is_primary_mouse_button_down(&self) -> bool {
+    let primary = self.primary_mouse_button();
+    self.is_mouse_down(&primary)
   }
 
   /// Gets the top-level window at the specified point.
