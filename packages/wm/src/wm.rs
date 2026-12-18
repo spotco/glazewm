@@ -187,6 +187,23 @@ impl WindowManager {
   ) -> anyhow::Result<Uuid> {
     let state = &mut self.state;
 
+    // Reconcile logical focus with the live OS foreground before running
+    // untargeted commands (such as keybindings) so a missed OS focus event
+    // cannot leave commands like `toggle-fullscreen` acting on a buried
+    // window behind the visible foreground window. Diagnostic-only dumps
+    // stay read-only so they capture any desync faithfully.
+    let is_diagnostic_only = !commands.is_empty()
+      && commands
+        .iter()
+        .all(|cmd| matches!(cmd, InvokeCommand::WmDumpState { .. }));
+    if subject_container_id.is_none()
+      && !state.is_paused
+      && !is_diagnostic_only
+      && !state.pending_sync.needs_focus_update()
+    {
+      reconcile_live_foreground_before_command(state, config)?;
+    }
+
     // Get the container to run WM commands with.
     let subject_container = match subject_container_id {
       Some(id) => state.container_by_id(id).with_context(|| {
@@ -1143,5 +1160,496 @@ impl WindowManager {
     );
     tracing::info!("{msg}");
     crate::commands::general::layout_debug_log(msg);
+  }
+}
+
+/// Reconciles GlazeWM's logical focus with the live OS foreground window
+/// before dispatching an untargeted command (e.g. a keybinding).
+///
+/// Only adopts a managed window that is currently displayed on an active
+/// workspace and not superseded by an active lifecycle focus recovery.
+fn reconcile_live_foreground_before_command(
+  state: &mut WmState,
+  config: &mut UserConfig,
+) -> anyhow::Result<()> {
+  let Some(live_window) = state.displayed_managed_native_foreground()
+  else {
+    return Ok(());
+  };
+
+  if state.lifecycle_recovery_prefers_other_window(&live_window.native()) {
+    return Ok(());
+  }
+
+  let live_container: Container = live_window.clone().into();
+  if state.focused_container().as_ref() == Some(&live_container) {
+    state.is_focus_synced = true;
+    #[cfg(target_os = "windows")]
+    if state.observed_native_foreground_id()
+      != Some(live_window.native().id())
+    {
+      state.note_native_foreground(live_window.native().id());
+    }
+    return Ok(());
+  }
+
+  let live_native = live_window.native().clone();
+  layout_debug_log(format!(
+    "reconciling stale logical focus to live OS foreground handle={:?} before command",
+    live_native.id()
+  ));
+  handle_window_focused(&live_native, None, state, config)
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod fullscreen_focus_desync_tests {
+  use std::time::{Duration, Instant};
+
+  use tokio::sync::mpsc;
+  use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+  };
+  use wm_common::{
+    GapsConfig, InvokeCommand, TilingDirection, WindowState,
+    WorkspaceConfig,
+  };
+  use wm_platform::{
+    EventLoop, NativeWindow, PlatformEvent, Rect, WindowEvent,
+    WindowEventNotification,
+  };
+
+  use super::*;
+  use crate::{
+    commands::{container::attach_container, monitor::add_monitor},
+    models::{NativeMonitorProperties, Workspace},
+    test_utils::TestNativeWindow,
+    traits::WindowGetters,
+  };
+
+  /// Pumps pending Win32 messages on the current test thread so
+  /// `TestNativeWindow` instances process activation and resize messages
+  /// promptly.
+  fn pump_messages() {
+    let mut msg = MSG::default();
+    // SAFETY: Standard Win32 message pump for windows created on this
+    // thread.
+    unsafe {
+      while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let _ = TranslateMessage(&raw const msg);
+        DispatchMessageW(&raw const msg);
+      }
+    }
+  }
+
+  /// Activates `target` as the real OS foreground window and waits briefly
+  /// for `GetForegroundWindow()` to observe it.
+  fn focus_real_os_window(wm: &WindowManager, target: &NativeWindow) {
+    target.focus().expect("focus native test window");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+      pump_messages();
+      if wm
+        .state
+        .dispatcher
+        .focused_window()
+        .is_ok_and(|fg| fg.id() == target.id())
+      {
+        return;
+      }
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    let actual = wm.state.dispatcher.focused_window().ok().map(|w| w.id());
+    panic!("expected OS foreground {:?}, got {:?}", target.id(), actual);
+  }
+
+  fn test_config() -> UserConfig {
+    let config_path = std::env::temp_dir()
+      .join(format!("glazewm-fs-desync-test-{}.yaml", Uuid::new_v4()));
+    let yaml = concat!(
+      "general:\n",
+      "  cursor_jump:\n",
+      "    enabled: false\n",
+      "  hide_method: 'hide'\n",
+      "gaps:\n",
+      "  inner_gap: '0px'\n",
+      "  outer_gap:\n",
+      "    top: '0px'\n",
+      "    right: '0px'\n",
+      "    bottom: '0px'\n",
+      "    left: '0px'\n",
+      "window_behavior:\n",
+      "  initial_state: 'tiling'\n",
+      "  state_defaults:\n",
+      "    fullscreen:\n",
+      "      maximized: false\n",
+      "      shown_on_top: false\n",
+      "workspaces:\n",
+      "  - name: '1'\n",
+      "    keep_alive: true\n",
+      "window_rules: []\n",
+    );
+    std::fs::write(&config_path, yaml).expect("write test config");
+    let config = UserConfig::new(Some(config_path.clone()))
+      .expect("load test config");
+    let _ = std::fs::remove_file(&config_path);
+    config
+  }
+
+  struct TwoWindowFixture {
+    wm: WindowManager,
+    config: UserConfig,
+    brave: TestNativeWindow,
+    terminal: TestNativeWindow,
+    _event_loop: EventLoop,
+  }
+
+  impl TwoWindowFixture {
+    fn new() -> Self {
+      let (event_loop, dispatcher) = EventLoop::new().expect("event loop");
+      let (event_tx, event_rx) = mpsc::unbounded_channel();
+      let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+      let mut state = WmState::new(dispatcher, event_tx, exit_tx);
+
+      let display = state
+        .dispatcher
+        .sorted_displays()
+        .expect("displays")
+        .into_iter()
+        .next()
+        .expect("primary display");
+      let monitor_props =
+        NativeMonitorProperties::try_from(&display).expect("monitor");
+      let work_area = monitor_props.working_area.clone();
+      let monitor =
+        add_monitor(display, monitor_props, &mut state).expect("monitor");
+
+      let workspace = Workspace::new(
+        WorkspaceConfig {
+          name: "1".into(),
+          display_name: None,
+          bind_to_monitor: None,
+          keep_alive: true,
+        },
+        GapsConfig::default(),
+        TilingDirection::Horizontal,
+      );
+      attach_container(&workspace.clone().into(), &monitor.into(), None)
+        .expect("attach workspace");
+
+      let mut config = test_config();
+      let mut wm = WindowManager {
+        event_rx,
+        exit_rx,
+        state,
+      };
+
+      let spawn_rect =
+        Rect::from_xy(work_area.left + 80, work_area.top + 80, 400, 300);
+      let brave = TestNativeWindow::new_manageable(&spawn_rect);
+      let terminal = TestNativeWindow::new_manageable(&spawn_rect);
+      pump_messages();
+
+      wm.state.set_primary_mouse_button_down_for_test(Some(false));
+      for (label, native) in
+        [("brave", brave.native()), ("terminal", terminal.native())]
+      {
+        wm.process_event(
+          PlatformEvent::Window(WindowEvent::Shown {
+            window: native.clone(),
+            notification: WindowEventNotification(None),
+          }),
+          &mut config,
+        )
+        .expect("manage window");
+        assert!(
+          wm.state.window_from_native(native).is_some(),
+          "expected {label} to be managed (visible={:?}, deferred={})",
+          native.is_visible(),
+          wm.state.has_deferred_drag_windows(),
+        );
+      }
+      pump_messages();
+
+      Self {
+        wm,
+        config,
+        brave,
+        terminal,
+        _event_loop: event_loop,
+      }
+    }
+
+    fn deliver_focus(&mut self, native: &NativeWindow) {
+      self
+        .wm
+        .process_event(
+          PlatformEvent::Window(WindowEvent::Focused {
+            window: native.clone(),
+            notification: WindowEventNotification(None),
+            event_time_ms: None,
+          }),
+          &mut self.config,
+        )
+        .expect("process focus event");
+      pump_messages();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+      self
+        .wm
+        .process_commands(
+          &vec![InvokeCommand::ToggleFullscreen {
+            maximized: None,
+            shown_on_top: None,
+          }],
+          None,
+          &mut self.config,
+        )
+        .expect("toggle fullscreen");
+      pump_messages();
+    }
+
+    fn window_state(&self, native: &NativeWindow) -> WindowState {
+      self
+        .wm
+        .state
+        .window_from_native(native)
+        .expect("managed window")
+        .state()
+    }
+
+    fn focused_handle(&self) -> Option<wm_platform::WindowId> {
+      self
+        .wm
+        .state
+        .focused_container()
+        .and_then(|c| c.as_window_container().ok())
+        .map(|w| w.native().id())
+    }
+  }
+
+  /// Reproduces the two-fullscreen `Super+F` unresponsive bug:
+  ///
+  /// Both `brave` and `terminal` are in `WindowState::Fullscreen`. Real OS
+  /// foreground moves to `brave` (as in an Alt-Tab whose
+  /// `EVENT_SYSTEM_FOREGROUND` for `brave` was missed), while GlazeWM's
+  /// logical `focused_container` remains stuck on `terminal`. Pressing
+  /// `Super+F` (`ToggleFullscreen`) must reconcile against
+  /// `GetForegroundWindow()` and un-fullscreen `brave` instead of
+  /// invisibly toggling `terminal` behind it.
+  #[test]
+  fn toggle_fullscreen_reconciles_os_foreground_when_both_windows_fullscreen(
+  ) {
+    let mut fx = TwoWindowFixture::new();
+    let brave_native = fx.brave.native().clone();
+    let terminal_native = fx.terminal.native().clone();
+
+    // Put Brave into fullscreen.
+    focus_real_os_window(&fx.wm, &brave_native);
+    fx.deliver_focus(&brave_native);
+    fx.toggle_fullscreen();
+    assert!(
+      matches!(fx.window_state(&brave_native), WindowState::Fullscreen(_)),
+      "brave enters fullscreen"
+    );
+
+    // Switch to Terminal and put Terminal into fullscreen too.
+    focus_real_os_window(&fx.wm, &terminal_native);
+    fx.deliver_focus(&terminal_native);
+    fx.toggle_fullscreen();
+    assert!(
+      matches!(
+        fx.window_state(&terminal_native),
+        WindowState::Fullscreen(_)
+      ),
+      "terminal enters fullscreen"
+    );
+    assert_eq!(fx.focused_handle(), Some(terminal_native.id()));
+
+    // OS foreground switches back to fullscreen Brave without GlazeWM
+    // receiving `WindowEvent::Focused` for Brave.
+    focus_real_os_window(&fx.wm, &brave_native);
+    assert_eq!(
+      fx.focused_handle(),
+      Some(terminal_native.id()),
+      "precondition: WM logical focus is stale on terminal"
+    );
+
+    // User presses Super+F expecting Brave (the visible OS foreground
+    // fullscreen window) to exit fullscreen.
+    fx.toggle_fullscreen();
+
+    assert_eq!(
+      fx.window_state(&brave_native),
+      WindowState::Tiling,
+      "Super+F must un-fullscreen the live OS foreground window (brave)"
+    );
+    assert!(
+      matches!(
+        fx.window_state(&terminal_native),
+        WindowState::Fullscreen(_)
+      ),
+      "Super+F must not silently toggle the buried terminal behind brave"
+    );
+    assert_eq!(fx.focused_handle(), Some(brave_native.id()));
+    assert!(fx.wm.state.is_focus_synced);
+  }
+
+  /// Reproduces Alt-Tab #2 (`00:23:27.620`): OS foreground has already
+  /// moved to fullscreen `brave` (without delivering
+  /// `WindowEvent::Focused` for `brave`), and a trailing
+  /// `UnknownForeground` event arrives for the dismissed `Task
+  /// Switching` window. GlazeWM must recognize the event as
+  /// stale and reconcile focus to the live managed foreground (`brave`).
+  #[test]
+  fn stale_unknown_foreground_after_alt_tab_reconciles_live_fullscreen_foreground(
+  ) {
+    let mut fx = TwoWindowFixture::new();
+    let brave_native = fx.brave.native().clone();
+    let terminal_native = fx.terminal.native().clone();
+    let task_switcher = TestNativeWindow::new();
+
+    // Brave is fullscreen; Terminal is tiling and focused in GlazeWM.
+    focus_real_os_window(&fx.wm, &brave_native);
+    fx.deliver_focus(&brave_native);
+    fx.toggle_fullscreen();
+    focus_real_os_window(&fx.wm, &terminal_native);
+    fx.deliver_focus(&terminal_native);
+    assert!(matches!(
+      fx.window_state(&brave_native),
+      WindowState::Fullscreen(_)
+    ));
+    assert_eq!(fx.window_state(&terminal_native), WindowState::Tiling);
+
+    // Alt-Tab commits to fullscreen Brave without delivering Brave's focus
+    // event, followed by a trailing `UnknownForeground` for Task
+    // Switching.
+    focus_real_os_window(&fx.wm, &brave_native);
+    fx.deliver_focus(task_switcher.native());
+
+    assert_eq!(
+      fx.focused_handle(),
+      Some(brave_native.id()),
+      "stale Task Switching event must reconcile focus to live foreground brave"
+    );
+    assert!(fx.wm.state.is_focus_synced);
+    assert_eq!(
+      fx.wm.state.observed_native_foreground_id(),
+      Some(brave_native.id())
+    );
+    assert_eq!(
+      fx.wm.state.fullscreen_shell_marked.get(&brave_native.id()),
+      Some(&true),
+      "reconciled fullscreen brave should be shell-marked"
+    );
+
+    // Super+F now un-fullscreens Brave directly.
+    fx.toggle_fullscreen();
+    assert_eq!(fx.window_state(&brave_native), WindowState::Tiling);
+    assert_eq!(fx.window_state(&terminal_native), WindowState::Tiling);
+  }
+
+  /// Reproduces the trailing `Task Switching` clobber (`00:18:58`,
+  /// `00:23:40`): after Alt-Tab already focused fullscreen `brave` and
+  /// shell-marked it, a stale `UnknownForeground` event for `Task
+  /// Switching` arrives while `GetForegroundWindow()` is still `brave`.
+  /// It must not unsync focus or strip `brave`'s shell fullscreen mark.
+  #[test]
+  fn stale_unknown_foreground_does_not_clobber_fullscreen_shell_mark() {
+    let mut fx = TwoWindowFixture::new();
+    let brave_native = fx.brave.native().clone();
+    let task_switcher = TestNativeWindow::new();
+
+    focus_real_os_window(&fx.wm, &brave_native);
+    fx.deliver_focus(&brave_native);
+    fx.toggle_fullscreen();
+    assert!(fx.wm.state.is_focus_synced);
+    assert_eq!(
+      fx.wm.state.observed_native_foreground_id(),
+      Some(brave_native.id())
+    );
+    assert_eq!(
+      fx.wm.state.fullscreen_shell_marked.get(&brave_native.id()),
+      Some(&true)
+    );
+
+    // Trailing Task Switching focus arrives while Brave is still live OS
+    // foreground.
+    fx.deliver_focus(task_switcher.native());
+
+    assert!(
+      fx.wm.state.is_focus_synced,
+      "stale Task Switching event must not clear is_focus_synced"
+    );
+    assert_eq!(
+      fx.wm.state.observed_native_foreground_id(),
+      Some(brave_native.id()),
+      "stale Task Switching event must not overwrite native_foreground"
+    );
+    assert_eq!(
+      fx.wm.state.fullscreen_shell_marked.get(&brave_native.id()),
+      Some(&true),
+      "stale Task Switching event must not unmark fullscreen on live foreground"
+    );
+  }
+
+  /// Guardrails:
+  /// 1. When an unknown window (`task_switcher`) genuinely *is* the live
+  ///    OS foreground (user is actively holding Alt-Tab), GlazeWM must
+  ///    still mark focus unsynced and unmark fullscreen on the background
+  ///    app.
+  /// 2. `wm-dump-state` must remain read-only with respect to logical
+  ///    focus so diagnostics capture desyncs faithfully.
+  #[test]
+  fn active_unknown_foreground_unmarks_fullscreen_and_dump_state_is_readonly(
+  ) {
+    let mut fx = TwoWindowFixture::new();
+    let brave_native = fx.brave.native().clone();
+    let terminal_native = fx.terminal.native().clone();
+    let active_switcher =
+      TestNativeWindow::new_manageable(&Rect::from_xy(120, 120, 300, 200));
+    pump_messages();
+
+    focus_real_os_window(&fx.wm, &brave_native);
+    fx.deliver_focus(&brave_native);
+    fx.toggle_fullscreen();
+    assert_eq!(
+      fx.wm.state.fullscreen_shell_marked.get(&brave_native.id()),
+      Some(&true)
+    );
+
+    // Switcher genuinely owns live OS foreground.
+    focus_real_os_window(&fx.wm, active_switcher.native());
+    fx.deliver_focus(active_switcher.native());
+    assert!(!fx.wm.state.is_focus_synced);
+    assert_eq!(
+      fx.wm.state.fullscreen_shell_marked.get(&brave_native.id()),
+      Some(&false),
+      "active unknown foreground must clear fullscreen shell mark"
+    );
+    assert_eq!(fx.focused_handle(), Some(brave_native.id()));
+
+    // Now simulate a desync where terminal is live OS foreground while
+    // logical focus is still brave, and ensure `wm-dump-state` does not
+    // mutate logical focus.
+    focus_real_os_window(&fx.wm, &terminal_native);
+    let dump_path = std::env::temp_dir()
+      .join(format!("glazewm-dump-readonly-{}.json", Uuid::new_v4()));
+    fx.wm
+      .process_commands(
+        &vec![InvokeCommand::WmDumpState {
+          path: Some(dump_path.clone()),
+        }],
+        None,
+        &mut fx.config,
+      )
+      .expect("wm-dump-state");
+    let _ = std::fs::remove_file(&dump_path);
+
+    assert_eq!(
+      fx.focused_handle(),
+      Some(brave_native.id()),
+      "wm-dump-state must not mutate logical focus before capturing"
+    );
   }
 }

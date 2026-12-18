@@ -925,6 +925,19 @@ impl WmState {
     self.lifecycle_focus_recovery.is_some()
   }
 
+  /// Returns `true` when an unexpired lifecycle focus recovery is steering
+  /// focus toward a window other than `native_window`.
+  pub(crate) fn lifecycle_recovery_prefers_other_window(
+    &self,
+    native_window: &NativeWindow,
+  ) -> bool {
+    let Some(recovery) = &self.lifecycle_focus_recovery else {
+      return false;
+    };
+    Instant::now() < recovery.expires_at
+      && recovery.target.id() != native_window.id()
+  }
+
   /// Records a logical focus change before focus order is updated.
   #[cfg(target_os = "windows")]
   pub(crate) fn note_focus_handoff(
@@ -1349,13 +1362,7 @@ impl WmState {
       return false;
     }
 
-    #[cfg(test)]
-    let foreground = self
-      .test_focused_window
-      .clone()
-      .or_else(|| self.dispatcher.focused_window().ok());
-    #[cfg(not(test))]
-    let foreground = self.dispatcher.focused_window().ok();
+    let foreground = self.live_native_foreground();
 
     if let Some(foreground) = foreground {
       if self
@@ -1487,6 +1494,47 @@ impl WmState {
       is_live_visible,
       is_native_in_movesize_loop,
     )
+  }
+
+  /// Returns the live OS foreground window (`GetForegroundWindow` on
+  /// Windows), honoring `test_focused_window` when pinned in tests.
+  pub(crate) fn live_native_foreground(&self) -> Option<NativeWindow> {
+    #[cfg(test)]
+    {
+      self
+        .test_focused_window
+        .clone()
+        .or_else(|| self.dispatcher.focused_window().ok())
+    }
+    #[cfg(not(test))]
+    {
+      self.dispatcher.focused_window().ok()
+    }
+  }
+
+  /// Returns the currently displayed managed window owning live OS
+  /// foreground, if any.
+  ///
+  /// Windows on hidden workspaces or with stale native identities are
+  /// excluded so a transient workspace switch or recycled handle never
+  /// hijacks logical focus.
+  pub(crate) fn displayed_managed_native_foreground(
+    &self,
+  ) -> Option<WindowContainer> {
+    let foreground = self.live_native_foreground()?;
+    let window = self.window_from_native(&foreground)?;
+    #[cfg(target_os = "windows")]
+    if !window.native().identity_is_current() {
+      return None;
+    }
+    let on_displayed_workspace = window
+      .workspace()
+      .is_some_and(|workspace| workspace.is_displayed());
+    let is_shown = matches!(
+      window.display_state(),
+      wm_common::DisplayState::Shown | wm_common::DisplayState::Showing
+    );
+    (on_displayed_workspace && is_shown).then_some(window)
   }
 
   /// Native foreground used for fullscreen shell and topmost updates.

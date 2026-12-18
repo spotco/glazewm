@@ -80,6 +80,52 @@ pub fn handle_window_focused(
   let focused_container =
     state.focused_container().context("No focused container.")?;
 
+  // Unknown foreground windows (the Alt-Tab switcher, for example) must
+  // not reconcile z-order. Doing so raises the logical tiled focus and
+  // pulls every other window behind the tiled group mid-gesture.
+  //
+  // However, Windows 11's `Task Switching`
+  // (`XamlExplorerHostIslandWindow`) and `ForegroundStaging` frequently
+  // emit a trailing `EVENT_SYSTEM_FOREGROUND` *after* foreground has
+  // already moved to a managed window (or when the managed window's own
+  // foreground event was dropped). Check the live OS foreground before
+  // treating the event as an active unknown foreground so we neither
+  // clobber `is_focus_synced` / fullscreen shell marks nor leave logical
+  // focus stranded on a buried window.
+  if found_window.is_none() {
+    if let Some(live_window) = state.displayed_managed_native_foreground()
+    {
+      let live_native = live_window.native().clone();
+      if focused_container == live_window.into() {
+        state.is_focus_synced = true;
+        accept_native_foreground(state, &live_native);
+        return Ok(());
+      }
+      if !state.lifecycle_recovery_prefers_other_window(&live_native) {
+        return handle_window_focused(
+          &live_native,
+          event_time_ms,
+          state,
+          config,
+        );
+      }
+    }
+
+    state.is_focus_synced = match focused_container.as_window_container() {
+      Ok(window) => *window.native() == *native_window,
+      _ => native_window.is_desktop_window().unwrap_or(false),
+    };
+    state.pending_sync.queue_focused_effect_update();
+    record_focus_diagnostic(
+      state,
+      native_window,
+      crate::diagnostic_history::FocusOutcome::UnknownForeground,
+      None,
+    );
+    accept_native_foreground(state, native_window);
+    return Ok(());
+  }
+
   // Update the focus sync state. If the OS focused window is not same as
   // the WM's focused container, then the focus is not synced.
   state.is_focus_synced = match focused_container.as_window_container() {
@@ -94,20 +140,6 @@ pub fn handle_window_focused(
   //  2. An ignored window.
   //  3. A window that received manual focus.
   state.pending_sync.queue_focused_effect_update();
-
-  // Unknown foreground windows (the Alt-Tab switcher, for example) must
-  // not reconcile z-order. Doing so raises the logical tiled focus and
-  // pulls every other window behind the tiled group mid-gesture.
-  if found_window.is_none() {
-    record_focus_diagnostic(
-      state,
-      native_window,
-      crate::diagnostic_history::FocusOutcome::UnknownForeground,
-      None,
-    );
-    accept_native_foreground(state, native_window);
-    return Ok(());
-  }
 
   if let Some(window) = found_window {
     let workspace = window.workspace().context("No workspace")?;
